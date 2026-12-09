@@ -3092,6 +3092,10 @@ func TestPR328Round2ReviewFixesCoverage(t *testing.T) {
 	})
 
 	t.Run("P1-10d writeRequest with ErrNoDeadline unblocks on cancel without stalling writeSem", func(t *testing.T) {
+		origAbortWait := daemonPipeAbortWait
+		daemonPipeAbortWait = 250 * time.Millisecond
+		t.Cleanup(func() { daemonPipeAbortWait = origAbortWait })
+
 		stdoutR, stdoutW := io.Pipe()
 		stdinR, stdinW := io.Pipe()
 		t.Cleanup(func() {
@@ -4141,6 +4145,9 @@ func TestPR328Round5ReviewFixesCoverage(t *testing.T) {
 		origHB := daemonHeartbeatTimeout
 		daemonHeartbeatTimeout = 20 * time.Millisecond
 		t.Cleanup(func() { daemonHeartbeatTimeout = origHB })
+		origAbortWait := daemonPipeAbortWait
+		daemonPipeAbortWait = 250 * time.Millisecond
+		t.Cleanup(func() { daemonPipeAbortWait = origAbortWait })
 
 		stdoutR, stdoutW := io.Pipe()
 		stdinR, stdinW := io.Pipe()
