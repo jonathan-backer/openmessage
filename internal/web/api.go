@@ -1088,8 +1088,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		publishMessages(convID)
 		publishConversations()
 		writeJSON(w, map[string]any{
-			"status":  resp.GetStatus().String(),
-			"success": success,
+			"message_id": resolvedMsgID,
+			"status":     resp.GetStatus().String(),
+			"success":    success,
 		})
 	}
 
@@ -2205,8 +2206,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		publishMessages(req.ConversationID)
 		publishConversations()
 		writeJSON(w, map[string]any{
-			"status":  resp.GetStatus().String(),
-			"success": success,
+			"message_id": resolvedMsgID,
+			"status":     resp.GetStatus().String(),
+			"success":    success,
 		})
 	})
 
@@ -3285,8 +3287,9 @@ func APIHandlerWithOptions(store *db.Store, cli *client.Client, logger zerolog.L
 		publishDrafts(draft.ConversationID)
 		publishConversations()
 		writeJSON(w, map[string]any{
-			"status":  resp.GetStatus().String(),
-			"success": success,
+			"message_id": resolvedMsgID,
+			"status":     resp.GetStatus().String(),
+			"success":    success,
 		})
 	})
 
