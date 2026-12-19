@@ -20,6 +20,13 @@ var sendPeerMessage = func(cli *whatsmeow.Client, ctx context.Context, message *
 	return cli.SendPeerMessage(ctx, message)
 }
 
+var sendPlaceholderResend = func(cli *whatsmeow.Client, ctx context.Context, chat, sender watypes.JID, msgID string) (whatsmeow.SendResponse, error) {
+	if cli == nil || cli.Store == nil {
+		return whatsmeow.SendResponse{}, nil
+	}
+	return cli.SendPeerMessage(ctx, cli.BuildUnavailableMessageRequest(chat, sender, msgID))
+}
+
 const (
 	undecryptableBackfillBaseCount        = 20
 	undecryptableBackfillMaxCount         = 50
@@ -554,6 +561,13 @@ func (b *Bridge) handleUndecryptableMessageWithSource(source *whatsmeow.Client, 
 		}
 	}
 	missedCount = st.MissedCount
+	var resendCli *whatsmeow.Client
+	if changed && !alreadySeen {
+		resendCli = source
+		if resendCli == nil {
+			resendCli = b.client
+		}
+	}
 	b.mu.Unlock()
 
 	if changed {
@@ -565,6 +579,69 @@ func (b *Bridge) handleUndecryptableMessageWithSource(source *whatsmeow.Client, 
 			Int("missed_count", missedCount).
 			Msg("Recorded undecryptable WhatsApp message for backfill on next message")
 	}
+	if resendCli != nil {
+		b.requestPlaceholderResendForEvent(resendCli, chatJID, evt, msgID)
+	}
+}
+
+func distinctUndecryptableTargetChats(candidates ...watypes.JID) []watypes.JID {
+	var targetChats []watypes.JID
+	for _, jid := range candidates {
+		jid = jid.ToNonAD()
+		if jid.IsEmpty() {
+			continue
+		}
+		dup := false
+		for _, existing := range targetChats {
+			if existing.String() == jid.String() {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			targetChats = append(targetChats, jid)
+		}
+	}
+	return targetChats
+}
+
+func (b *Bridge) requestPlaceholderResendForEvent(cli *whatsmeow.Client, normChat watypes.JID, evt *waevents.UndecryptableMessage, msgID string) {
+	rawChat := evt.Info.Chat.ToNonAD()
+	targetChats := distinctUndecryptableTargetChats(normChat, rawChat)
+	if len(targetChats) == 0 {
+		return
+	}
+	isFromMe := evt.Info.IsFromMe
+	isGroup := evt.Info.IsGroup
+	rawSender := evt.Info.Sender.ToNonAD()
+	resendFn := sendPlaceholderResend
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), undecryptableBackfillTimeout)
+		defer cancel()
+		for _, targetChat := range targetChats {
+			sender := watypes.EmptyJID
+			if !isFromMe {
+				if !rawSender.IsEmpty() {
+					sender = rawSender
+				} else if !isGroup {
+					sender = targetChat
+				}
+			}
+			if _, err := resendFn(cli, ctx, targetChat, sender, msgID); err != nil {
+				b.logger.Debug().
+					Err(err).
+					Str("chat_jid", targetChat.String()).
+					Str("msg_id", msgID).
+					Msg("Failed to request WhatsApp placeholder resend for undecryptable message")
+				continue
+			}
+			b.logger.Info().
+				Str("chat_jid", targetChat.String()).
+				Str("msg_id", msgID).
+				Bool("from_me", isFromMe).
+				Msg("Requested WhatsApp placeholder resend for undecryptable message")
+		}
+	}()
 }
 
 func (b *Bridge) isEligibleUndecryptableBackfillAnchor(chatJID watypes.JID, evt *waevents.Message) bool {
@@ -720,28 +797,15 @@ func (b *Bridge) maybeTriggerUndecryptableBackfill(source *whatsmeow.Client, cha
 
 	// Build distinct target chat JIDs: prefer normalized PN JID first when
 	// available, then raw JID or known LID if different, because WhatsApp's
-	// primary device may index HistorySyncOnDemandRequest by either space.
-	var targetChats []watypes.JID
-	addTargetChat := func(jid watypes.JID) {
-		jid = jid.ToNonAD()
-		if jid.IsEmpty() {
-			return
-		}
-		for _, existing := range targetChats {
-			if existing.String() == jid.String() {
-				return
-			}
-		}
-		targetChats = append(targetChats, jid)
-	}
-	addTargetChat(normChat)
-	addTargetChat(rawChat)
-	addTargetChat(lidChat)
+	// primary device may index HistorySyncOnDemandRequest / placeholder resends
+	// by either space.
+	targetChats := distinctUndecryptableTargetChats(normChat, rawChat, lidChat)
 	if len(targetChats) == 0 {
 		b.releaseUndecryptableBackfill(matchedKey, false, attempt)
 		return
 	}
 
+	resendFn := sendPlaceholderResend
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), undecryptableBackfillTimeout)
 		defer cancel()
@@ -789,6 +853,27 @@ func (b *Bridge) maybeTriggerUndecryptableBackfill(source *whatsmeow.Client, cha
 			Int("count", count).
 			Int("missed_count", attempt.MissedCount).
 			Msg("Requested WhatsApp history sync backfill after undecryptable message")
+		if len(attempt.CoveredIDs) > 0 && !evt.Info.IsGroup {
+			// Primary devices often return empty ON_DEMAND payloads, so also retry
+			// PLACEHOLDER_MESSAGE_RESEND for the exact dropped IDs when persisted
+			// across restarts or earlier failures.
+			resendChat := targetChats[0]
+			limit := len(attempt.CoveredIDs)
+			if limit > undecryptableBackfillMaxCount {
+				limit = undecryptableBackfillMaxCount
+			}
+			for _, droppedID := range attempt.CoveredIDs[:limit] {
+				for _, sender := range []watypes.JID{resendChat, watypes.EmptyJID} {
+					if _, err := resendFn(cli, ctx, resendChat, sender, droppedID); err != nil {
+						b.logger.Debug().
+							Err(err).
+							Str("chat_jid", resendChat.String()).
+							Str("msg_id", droppedID).
+							Msg("Failed to retry WhatsApp placeholder resend during backfill")
+					}
+				}
+			}
+		}
 		b.releaseUndecryptableBackfill(matchedKey, true, attempt)
 	}()
 }

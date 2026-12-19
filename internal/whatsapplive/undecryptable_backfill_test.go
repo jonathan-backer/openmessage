@@ -144,7 +144,14 @@ func TestUndecryptableBackfillTriggersViaSendPeerMessageAndClears(t *testing.T) 
 	b.client = &whatsmeow.Client{}
 
 	origSendPeer := sendPeerMessage
-	defer func() { sendPeerMessage = origSendPeer }()
+	origSendResend := sendPlaceholderResend
+	defer func() {
+		sendPeerMessage = origSendPeer
+		sendPlaceholderResend = origSendResend
+	}()
+	sendPlaceholderResend = func(_ *whatsmeow.Client, _ context.Context, _, _ watypes.JID, _ string) (whatsmeow.SendResponse, error) {
+		return whatsmeow.SendResponse{}, nil
+	}
 
 	reqCh := make(chan *waE2E.Message, 4)
 	sendPeerMessage = func(_ *whatsmeow.Client, _ context.Context, message *waE2E.Message) (whatsmeow.SendResponse, error) {
@@ -253,7 +260,14 @@ func TestUndecryptableBackfillMidFlightMissResetsAttempts(t *testing.T) {
 	})
 
 	origSendPeer := sendPeerMessage
-	defer func() { sendPeerMessage = origSendPeer }()
+	origSendResend := sendPlaceholderResend
+	defer func() {
+		sendPeerMessage = origSendPeer
+		sendPlaceholderResend = origSendResend
+	}()
+	sendPlaceholderResend = func(_ *whatsmeow.Client, _ context.Context, _, _ watypes.JID, _ string) (whatsmeow.SendResponse, error) {
+		return whatsmeow.SendResponse{}, nil
+	}
 
 	entered := make(chan struct{})
 	proceed := make(chan struct{})
@@ -301,7 +315,14 @@ func TestUndecryptableBackfillRetriesCooldownAndDeletesAtMaxAttempts(t *testing.
 	})
 
 	origSendPeer := sendPeerMessage
-	defer func() { sendPeerMessage = origSendPeer }()
+	origSendResend := sendPlaceholderResend
+	defer func() {
+		sendPeerMessage = origSendPeer
+		sendPlaceholderResend = origSendResend
+	}()
+	sendPlaceholderResend = func(_ *whatsmeow.Client, _ context.Context, _, _ watypes.JID, _ string) (whatsmeow.SendResponse, error) {
+		return whatsmeow.SendResponse{}, nil
+	}
 
 	var mu sync.Mutex
 	calls := 0
@@ -401,7 +422,14 @@ func TestUndecryptableBackfillSkipsOlderOrRetriedAnchorsAndDropsRecoveredIDs(t *
 	b.client = &whatsmeow.Client{}
 
 	origSendPeer := sendPeerMessage
-	defer func() { sendPeerMessage = origSendPeer }()
+	origSendResend := sendPlaceholderResend
+	defer func() {
+		sendPeerMessage = origSendPeer
+		sendPlaceholderResend = origSendResend
+	}()
+	sendPlaceholderResend = func(_ *whatsmeow.Client, _ context.Context, _, _ watypes.JID, _ string) (whatsmeow.SendResponse, error) {
+		return whatsmeow.SendResponse{}, nil
+	}
 
 	reqCh := make(chan *waE2E.Message, 4)
 	sendPeerMessage = func(_ *whatsmeow.Client, _ context.Context, message *waE2E.Message) (whatsmeow.SendResponse, error) {
@@ -529,7 +557,14 @@ func TestUndecryptableBackfillSkipsIneligibleAnchorMessages(t *testing.T) {
 	b.client = &whatsmeow.Client{}
 
 	origSendPeer := sendPeerMessage
-	defer func() { sendPeerMessage = origSendPeer }()
+	origSendResend := sendPlaceholderResend
+	defer func() {
+		sendPeerMessage = origSendPeer
+		sendPlaceholderResend = origSendResend
+	}()
+	sendPlaceholderResend = func(_ *whatsmeow.Client, _ context.Context, _, _ watypes.JID, _ string) (whatsmeow.SendResponse, error) {
+		return whatsmeow.SendResponse{}, nil
+	}
 
 	calls := 0
 	sendPeerMessage = func(_ *whatsmeow.Client, _ context.Context, _ *waE2E.Message) (whatsmeow.SendResponse, error) {
@@ -591,7 +626,14 @@ func TestUndecryptableBackfillLargeBurstCapsAtWindowAndClears(t *testing.T) {
 	b.client = &whatsmeow.Client{}
 
 	origSendPeer := sendPeerMessage
-	defer func() { sendPeerMessage = origSendPeer }()
+	origSendResend := sendPlaceholderResend
+	defer func() {
+		sendPeerMessage = origSendPeer
+		sendPlaceholderResend = origSendResend
+	}()
+	sendPlaceholderResend = func(_ *whatsmeow.Client, _ context.Context, _, _ watypes.JID, _ string) (whatsmeow.SendResponse, error) {
+		return whatsmeow.SendResponse{}, nil
+	}
 
 	reqCh := make(chan *waE2E.Message, 4)
 	sendPeerMessage = func(_ *whatsmeow.Client, _ context.Context, message *waE2E.Message) (whatsmeow.SendResponse, error) {
@@ -721,7 +763,14 @@ func TestUndecryptableBackfillWiringApplyEventAndCommittedGate(t *testing.T) {
 	}()
 
 	origSendPeer := sendPeerMessage
-	defer func() { sendPeerMessage = origSendPeer }()
+	origSendResend := sendPlaceholderResend
+	defer func() {
+		sendPeerMessage = origSendPeer
+		sendPlaceholderResend = origSendResend
+	}()
+	sendPlaceholderResend = func(_ *whatsmeow.Client, _ context.Context, _, _ watypes.JID, _ string) (whatsmeow.SendResponse, error) {
+		return whatsmeow.SendResponse{}, nil
+	}
 
 	reqCh := make(chan *waE2E.Message, 2)
 	sendPeerMessage = func(_ *whatsmeow.Client, _ context.Context, message *waE2E.Message) (whatsmeow.SendResponse, error) {
@@ -976,7 +1025,14 @@ func TestUndecryptableBackfillLegacyWriteFailureRetainsMarker(t *testing.T) {
 	}()
 
 	origSendPeer := sendPeerMessage
-	defer func() { sendPeerMessage = origSendPeer }()
+	origSendResend := sendPlaceholderResend
+	defer func() {
+		sendPeerMessage = origSendPeer
+		sendPlaceholderResend = origSendResend
+	}()
+	sendPlaceholderResend = func(_ *whatsmeow.Client, _ context.Context, _, _ watypes.JID, _ string) (whatsmeow.SendResponse, error) {
+		return whatsmeow.SendResponse{}, nil
+	}
 
 	calls := 0
 	sendPeerMessage = func(_ *whatsmeow.Client, _ context.Context, _ *waE2E.Message) (whatsmeow.SendResponse, error) {
@@ -1322,7 +1378,14 @@ func TestUndecryptableBackfillPNAnchorFindsLIDMarkerAndSendsBoth(t *testing.T) {
 	_ = sessionDB.Close()
 
 	origSendPeer := sendPeerMessage
-	defer func() { sendPeerMessage = origSendPeer }()
+	origSendResend := sendPlaceholderResend
+	defer func() {
+		sendPeerMessage = origSendPeer
+		sendPlaceholderResend = origSendResend
+	}()
+	sendPlaceholderResend = func(_ *whatsmeow.Client, _ context.Context, _, _ watypes.JID, _ string) (whatsmeow.SendResponse, error) {
+		return whatsmeow.SendResponse{}, nil
+	}
 
 	reqCh := make(chan *waE2E.Message, 4)
 	sendPeerMessage = func(_ *whatsmeow.Client, _ context.Context, message *waE2E.Message) (whatsmeow.SendResponse, error) {
@@ -1364,4 +1427,77 @@ func TestUndecryptableBackfillPNAnchorFindsLIDMarkerAndSendsBoth(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("expected @lid marker to clear after PN anchor triggered backfill")
+}
+
+func TestUndecryptableBackfillRequestsPlaceholderResend(t *testing.T) {
+	b := newTestBackfillBridge(t)
+	pnChat := watypes.NewJID("12269786333", watypes.DefaultUserServer)
+	lidChat := watypes.NewJID("270781078569027", watypes.HiddenUserServer)
+	b.client = &whatsmeow.Client{}
+
+	origSendPeer := sendPeerMessage
+	origSendResend := sendPlaceholderResend
+	defer func() {
+		sendPeerMessage = origSendPeer
+		sendPlaceholderResend = origSendResend
+	}()
+
+	type resendCall struct {
+		chat   watypes.JID
+		sender watypes.JID
+		msgID  string
+	}
+	resendCh := make(chan resendCall, 8)
+	sendPlaceholderResend = func(_ *whatsmeow.Client, _ context.Context, chat, sender watypes.JID, msgID string) (whatsmeow.SendResponse, error) {
+		resendCh <- resendCall{chat: chat, sender: sender, msgID: msgID}
+		return whatsmeow.SendResponse{}, nil
+	}
+	sendPeerMessage = func(_ *whatsmeow.Client, _ context.Context, _ *waE2E.Message) (whatsmeow.SendResponse, error) {
+		return whatsmeow.SendResponse{}, nil
+	}
+
+	// Incoming undecryptable message sends immediate placeholder resend with sender.
+	b.handleUndecryptableMessageWithSource(b.client, &waevents.UndecryptableMessage{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: lidChat, Sender: lidChat, IsFromMe: false},
+			ID:            "RESEND-IN-1",
+			Timestamp:     time.Unix(1797646418, 0),
+		},
+	})
+	gotIn := <-resendCh
+	if gotIn.chat != lidChat || gotIn.sender != lidChat || gotIn.msgID != "RESEND-IN-1" {
+		t.Fatalf("unexpected incoming resend call: %+v", gotIn)
+	}
+
+	// Outgoing undecryptable message sends immediate placeholder resend with EmptyJID sender.
+	b.handleUndecryptableMessageWithSource(b.client, &waevents.UndecryptableMessage{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: pnChat, Sender: watypes.NewJID("12268088753", watypes.DefaultUserServer), IsFromMe: true},
+			ID:            "RESEND-OUT-1",
+			Timestamp:     time.Unix(1797646450, 0),
+		},
+	})
+	gotOut := <-resendCh
+	if gotOut.chat != pnChat || !gotOut.sender.IsEmpty() || gotOut.msgID != "RESEND-OUT-1" {
+		t.Fatalf("unexpected outgoing resend call: %+v", gotOut)
+	}
+
+	// Triggering backfill also retries placeholder resend for the persisted covered IDs (both fromMe=false and fromMe=true).
+	b.maybeTriggerUndecryptableBackfill(b.client, pnChat, &waevents.Message{
+		Info:    watypes.MessageInfo{MessageSource: watypes.MessageSource{Chat: pnChat, Sender: pnChat}, ID: "ANCHOR-RESEND-1", Timestamp: time.Unix(1797646500, 0)},
+		Message: &waE2E.Message{Conversation: proto.String("hello")},
+	})
+
+	seenRetry := map[string]bool{}
+	for i := 0; i < 2; i++ {
+		select {
+		case c := <-resendCh:
+			seenRetry[c.msgID+":"+c.sender.String()] = true
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for retry placeholder resend %d", i)
+		}
+	}
+	if !seenRetry["RESEND-OUT-1:"+pnChat.String()] || !seenRetry["RESEND-OUT-1:"] {
+		t.Fatalf("expected both incoming and fromMe placeholder resend retries, got %+v", seenRetry)
+	}
 }
