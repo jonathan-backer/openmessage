@@ -769,6 +769,11 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 		if err != nil {
 			return fmt.Errorf("initialize local control authentication: %w", err)
 		}
+		receiptSettings, err := web.OpenReadReceiptSettingsStore(a.DataDir)
+		if err != nil {
+			return fmt.Errorf("initialize read receipt settings store: %w", err)
+		}
+		defer func() { _ = receiptSettings.Close() }()
 		httpHandler := http.Handler(nil)
 		if opts.web {
 			httpHandler = web.APIHandlerWithOptions(a.Store, nil, logger, mcpHTTPHandler, web.APIOptions{
@@ -777,6 +782,7 @@ func RunServe(logger zerolog.Logger, args ...string) error {
 				V2IngestCounters:        v2IngestCounters,
 				Activity:                freshnessActivity,
 				GoogleSMSPath:           googleSMSPathMonitor(stack, v2Ingest),
+				ReadReceiptSettings:     receiptSettings,
 				ReadReceiptTracker:      receiptTracker,
 				GoogleReadReceipts:      googleReceipts,
 				GooglePhone:             googleLifecycle,

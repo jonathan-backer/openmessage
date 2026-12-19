@@ -7,6 +7,7 @@ const (
 	EventTypeDrafts        = "drafts"
 	EventTypeHeartbeat     = "heartbeat"
 	EventTypeMessages      = "messages"
+	EventTypeSettings      = "settings"
 	EventTypeStatus        = "status"
 	EventTypeTyping        = "typing"
 
@@ -107,12 +108,21 @@ func (s *eventSubscriber) collapseLocked(incoming StreamEvent) {
 		statusEvt = incoming
 		hasStatus = true
 	}
+	settingsEvt, hasSettings := s.pending[EventTypeSettings]
+	if incoming.Type == EventTypeSettings {
+		settingsEvt = incoming
+		hasSettings = true
+	}
 
 	s.order = s.order[:0]
 	s.pending = make(map[string]StreamEvent)
 	if hasStatus {
 		s.pending[EventTypeStatus] = statusEvt
 		s.order = append(s.order, EventTypeStatus)
+	}
+	if hasSettings {
+		s.pending[EventTypeSettings] = settingsEvt
+		s.order = append(s.order, EventTypeSettings)
 	}
 	s.pending[EventTypeConversations] = StreamEvent{Type: EventTypeConversations}
 	s.pending[streamEventKey(StreamEvent{Type: EventTypeMessages})] = StreamEvent{Type: EventTypeMessages}
@@ -228,6 +238,15 @@ func (b *EventBroker) PublishStatus(connected bool) {
 	b.Publish(StreamEvent{
 		Type:      EventTypeStatus,
 		Connected: &connected,
+	})
+}
+
+func (b *EventBroker) PublishSettings() {
+	if b == nil {
+		return
+	}
+	b.Publish(StreamEvent{
+		Type: EventTypeSettings,
 	})
 }
 

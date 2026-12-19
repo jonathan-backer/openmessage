@@ -205,6 +205,7 @@ type readReceiptDispatcher struct {
 	store                   *db.Store
 	v2                      *V2Options
 	v2Primary               bool
+	settings                *ReadReceiptSettingsStore
 	tracker                 *ReadReceiptTracker
 	googleReceipts          *GoogleReadReceipts
 	googlePhone             GoogleReadPhone
@@ -218,6 +219,7 @@ func newReadReceiptDispatcher(store *db.Store, opts APIOptions, logger zerolog.L
 		store:                   store,
 		v2:                      opts.V2,
 		v2Primary:               opts.V2Primary,
+		settings:                opts.ReadReceiptSettings,
 		tracker:                 opts.ReadReceiptTracker,
 		googleReceipts:          opts.GoogleReadReceipts,
 		googlePhone:             opts.GooglePhone,
@@ -248,6 +250,16 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 	}
 	if len(req.Messages) > maxReadReceiptBatchItems {
 		req.Messages = req.Messages[:maxReadReceiptBatchItems]
+	}
+
+	if d.settings != nil && !d.settings.EnabledForConversation(req.ConversationID) {
+		writeJSON(w, map[string]any{
+			"status":   "ok",
+			"disabled": true,
+			"sent":     0,
+			"done_ids": []string{},
+		})
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), outboundReadReceiptTimeout)
@@ -346,7 +358,7 @@ func (d *readReceiptDispatcher) handleReadReceipts(w http.ResponseWriter, r *htt
 
 	sentCount := 0
 	for i, batch := range batches {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || (d.settings != nil && !d.settings.EnabledForConversation(req.ConversationID)) {
 			for j := i; j < len(batches); j++ {
 				for _, item := range batches[j].items {
 					d.tracker.FinishSend(item.entry, true)

@@ -384,6 +384,13 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 			return nil
 		}
 	}
+	receiptSettings, err := web.OpenReadReceiptSettingsStore(dataDir)
+	if err != nil {
+		_ = v2Store.Close()
+		_ = store.Close()
+		_ = os.RemoveAll(dataDir)
+		return nil, nil, err
+	}
 	receiptTracker := web.NewReadReceiptTracker()
 
 	var nextID atomic.Int64
@@ -506,9 +513,10 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		V2: &web.V2Options{
 			Service: messageService, Media: mediaService, V2Store: v2Store, Blobs: blobs, Registry: registry,
 		},
-		ReadReceiptTracker: receiptTracker,
-		GoogleReadReceipts: googleReceipts,
-		GooglePhone:        googlePhone,
+		ReadReceiptSettings: receiptSettings,
+		ReadReceiptTracker:  receiptTracker,
+		GoogleReadReceipts:  googleReceipts,
+		GooglePhone:         googlePhone,
 		SendWhatsAppReadReceipt: func(ctx context.Context, client any, conversationID string, messageIDs []string, senderID string, readAt time.Time) error {
 			c, ok := client.(*e2ePlatformClient)
 			if !ok || c == nil || c != getActiveClient("whatsapp") {
@@ -1066,6 +1074,7 @@ func newE2EServer(logger zerolog.Logger) (_ *e2eServer, cleanup func(), resultEr
 		runWG.Wait()
 		_ = v2DataProbe.Close()
 		_ = legacyDataProbe.Close()
+		_ = receiptSettings.Close()
 		_ = v2Store.Close()
 		_ = store.Close()
 		_ = os.RemoveAll(dataDir)

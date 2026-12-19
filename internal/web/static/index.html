@@ -1299,6 +1299,67 @@ html, body {
   margin-top: 10px;
 }
 
+.contact-popover-rr {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.contact-popover-rr-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.rr-segmented {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding: 2px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.rr-segmented-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 6px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  text-align: center;
+  transition: background 0.12s, color 0.12s;
+}
+
+.rr-segmented-btn:hover:not(.active) {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.rr-segmented-btn.active {
+  background: var(--accent);
+  color: var(--bg-deep);
+  font-weight: 600;
+}
+
+.rr-segmented-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.rr-segmented-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .chat-header-status {
   font-size: 12px;
   color: var(--text-muted);
@@ -7311,14 +7372,21 @@ html[data-theme="light"] .theme-icon-moon {
     whatsappAnimatedWebP: false,
     editCapabilities: { google: false, whatsapp: true, signal: true },
   };
-  const READ_RECEIPTS_PREF_KEY = 'openmessage:send-read-receipts';
   const MAX_SENT_READ_RECEIPT_KEYS = 5000;
   const sentReadReceiptKeys = new Set();
   let readReceiptTimer = null;
   let activeReadReceiptController = null;
   let activeReadReceiptConvoId = '';
   let pendingReadReceiptRecheck = false;
+  let readReceiptSettings = {
+    loaded: false,
+    global_default: false,
+    overrides: {},
+  };
   let readReceiptsPausedInTab = false;
+  const readReceiptPausedConvosInTab = new Set();
+  let readReceiptGlobalPending = false;
+  const readReceiptOverridePending = new Set();
   let browserOnline = browserReportsOnline();
   let networkIssueDetected = false;
   let googleStatus = {
@@ -9658,7 +9726,9 @@ html[data-theme="light"] .theme-icon-moon {
       ${showFilter ? '<input type="search" class="contact-popover-filter" id="contact-popover-filter" placeholder="Search members..." aria-label="Search members" autocomplete="off">' : ''}
       <div class="contact-popover-members" id="contact-popover-members" role="list" aria-label="Group members"></div>
       ${routePlatforms.length ? `<div class="contact-popover-routes">${routePlatforms.map(platform => platformBadgeHTML(platform)).join('')}</div>` : ''}
+      ${readReceiptControlHTML(activeConversation.ConversationID)}
     `;
+    wireReadReceiptControl($contactPopover, activeConversation.ConversationID);
     const $members = document.getElementById('contact-popover-members');
     const renderList = (query = '') => {
       if (!$members) return;
@@ -9737,8 +9807,10 @@ html[data-theme="light"] .theme-icon-moon {
         <div class="contact-popover-name">${escapeHtml(activeConversation.Name || 'Unknown')}</div>
         ${rows || '<div class="contact-popover-row"><span class="contact-popover-number">No contact number stored</span></div>'}
         ${routePlatforms.length ? `<div class="contact-popover-routes">${routePlatforms.map(platform => platformBadgeHTML(platform)).join('')}</div>` : ''}
+        ${readReceiptControlHTML(activeConversation.ConversationID)}
       `;
       wireContactPopoverCopyButtons($contactPopover, { closeOnCopy: true });
+      wireReadReceiptControl($contactPopover, activeConversation.ConversationID);
     }
     $contactPopover.hidden = false;
     if ($chatHeaderName) $chatHeaderName.setAttribute('aria-expanded', 'true');
@@ -11024,43 +11096,140 @@ html[data-theme="light"] .theme-icon-moon {
     return browserNotificationsSupported() && notificationsEnabled && notificationPermission() === 'granted';
   }
 
-  function readReadReceiptsPreference() {
+  function normalizeReadReceiptSettings(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const overrides = {};
+    if (src.overrides && typeof src.overrides === 'object') {
+      for (const [key, val] of Object.entries(src.overrides)) {
+        const mode = String(val || '').trim().toLowerCase();
+        if (key && (mode === 'on' || mode === 'off')) {
+          overrides[key] = mode;
+        }
+      }
+    }
+    return {
+      loaded: true,
+      global_default: src.global_default === true,
+      overrides,
+    };
+  }
+
+  function conversationReadReceiptMode(convoId) {
+    const id = String(convoId || '').trim();
+    if (!id) return 'default';
+    const mode = readReceiptSettings.overrides[id];
+    if (mode === 'on' || mode === 'off') return mode;
+    return 'default';
+  }
+
+  function readReadReceiptsPreference(convoId = activeConvoId) {
+    if (!readReceiptSettings.loaded) return false;
+    const id = String(convoId || '').trim();
+    if (id && readReceiptPausedConvosInTab.has(id)) return false;
+    if (id) {
+      const mode = readReceiptSettings.overrides[id];
+      if (mode === 'off') return false;
+      if (mode === 'on') return true;
+    }
     if (readReceiptsPausedInTab) return false;
-    try {
-      return window.localStorage.getItem(READ_RECEIPTS_PREF_KEY) === 'true';
-    } catch {
-      return false;
+    return readReceiptSettings.global_default === true;
+  }
+
+  function applyReadReceiptSettings(raw) {
+    if (!raw || typeof raw !== 'object') return;
+    const next = normalizeReadReceiptSettings(raw);
+    readReceiptSettings = next;
+    syncReadReceiptsButton();
+    if ($contactPopover && !$contactPopover.hidden && activeConversation) {
+      syncContactPopoverReadReceiptControl($contactPopover, activeConversation.ConversationID);
+    }
+    if (activeConvoId && readReadReceiptsPreference(activeConvoId)) {
+      scheduleVisibleReadReceiptCheck(80);
+    } else {
+      pauseReadReceiptsInTab();
     }
   }
 
-  function writeReadReceiptsPreference(enabled) {
-    if (!enabled) {
-      readReceiptsPausedInTab = true;
-    }
+  async function refreshReadReceiptsSettingsFromServer() {
     try {
-      if (enabled) {
-        window.localStorage.setItem(READ_RECEIPTS_PREF_KEY, 'true');
-        readReceiptsPausedInTab = false;
-      } else {
-        window.localStorage.removeItem(READ_RECEIPTS_PREF_KEY);
+      const data = await fetchJSON('/api/settings');
+      if (data && data.read_receipts) {
+        applyReadReceiptSettings(data.read_receipts);
       }
-      return true;
     } catch {
-      readReceiptsPausedInTab = true;
-      return false;
+      // Keep current in-memory state (already fail-closed on opt-out error).
     }
   }
 
   function syncReadReceiptsButton() {
     if (!$readReceiptsBtn) return;
-    const enabled = readReadReceiptsPreference();
+    const enabled = readReceiptSettings.loaded && !readReceiptsPausedInTab && readReceiptSettings.global_default === true;
     $readReceiptsBtn.classList.toggle('active', enabled);
     $readReceiptsBtn.setAttribute('aria-pressed', enabled ? 'true' : 'false');
     const label = enabled
-      ? 'Send read receipts (enabled — click to pause)'
-      : 'Send read receipts (paused — click to enable)';
+      ? 'Read receipts default: On (click to turn off)'
+      : 'Read receipts default: Off (click to turn on)';
     $readReceiptsBtn.title = label;
     $readReceiptsBtn.setAttribute('aria-label', label);
+  }
+
+  function readReceiptControlHTML(convoId) {
+    const id = String(convoId || '').trim();
+    if (!id) return '';
+    const mode = conversationReadReceiptMode(id);
+    const defaultLabel = readReceiptSettings.global_default && !readReceiptsPausedInTab
+      ? 'Default (On)'
+      : 'Default (Off)';
+    const disabled = readReceiptOverridePending.has(id) ? ' disabled' : '';
+    const options = [
+      { value: 'default', label: defaultLabel },
+      { value: 'on', label: 'Always on' },
+      { value: 'off', label: 'Always off' },
+    ];
+    return `
+      <div class="contact-popover-rr" data-rr-convo-id="${escapeHtml(id)}">
+        <div class="contact-popover-rr-label">Read receipts</div>
+        <div class="rr-segmented" role="radiogroup" aria-label="Read receipts for this conversation">
+          ${options.map(opt => {
+            const active = mode === opt.value;
+            return `<button type="button" class="rr-segmented-btn${active ? ' active' : ''}" role="radio" aria-checked="${active ? 'true' : 'false'}" data-rr-mode="${opt.value}"${disabled}>${escapeHtml(opt.label)}</button>`;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function syncContactPopoverReadReceiptControl(container, convoId) {
+    const id = String(convoId || '').trim();
+    if (!container || !id) return;
+    const wrap = container.querySelector('.contact-popover-rr');
+    if (!wrap || wrap.dataset.rrConvoId !== id) return;
+    const mode = conversationReadReceiptMode(id);
+    const defaultLabel = readReceiptSettings.global_default && !readReceiptsPausedInTab
+      ? 'Default (On)'
+      : 'Default (Off)';
+    const busy = readReceiptOverridePending.has(id);
+    wrap.querySelectorAll('.rr-segmented-btn').forEach(btn => {
+      const value = btn.dataset.rrMode || 'default';
+      const active = value === mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-checked', active ? 'true' : 'false');
+      btn.disabled = busy;
+      if (value === 'default') btn.textContent = defaultLabel;
+    });
+  }
+
+  function wireReadReceiptControl(container, convoId) {
+    const id = String(convoId || '').trim();
+    if (!container || !id) return;
+    const wrap = container.querySelector('.contact-popover-rr');
+    if (!wrap) return;
+    wrap.querySelectorAll('.rr-segmented-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.rrMode || 'default';
+        setConversationReadReceiptMode(id, mode).catch(() => {});
+      });
+    });
   }
 
   function rememberSentReadReceiptKey(key) {
@@ -11085,37 +11254,86 @@ html[data-theme="light"] .theme-icon-moon {
     }
   }
 
-  window.addEventListener('storage', (evt) => {
-    if (evt && evt.key !== null && evt.key !== READ_RECEIPTS_PREF_KEY) return;
-    if (evt && (evt.key === null || evt.newValue === 'true')) {
-      readReceiptsPausedInTab = false;
-    }
-    syncReadReceiptsButton();
-    if (readReadReceiptsPreference()) {
-      scheduleVisibleReadReceiptCheck(80);
-    } else {
+  async function toggleReadReceipts() {
+    if (readReceiptGlobalPending) return;
+    const currentEnabled = readReceiptSettings.loaded && !readReceiptsPausedInTab && readReceiptSettings.global_default === true;
+    const nextEnabled = !currentEnabled;
+    if (!nextEnabled) {
+      readReceiptsPausedInTab = true;
       pauseReadReceiptsInTab();
+      syncReadReceiptsButton();
     }
-  });
-
-  function toggleReadReceipts() {
-    const nextEnabled = !readReadReceiptsPreference();
-    const persisted = writeReadReceiptsPreference(nextEnabled);
-    const active = persisted && readReadReceiptsPreference();
-    syncReadReceiptsButton();
-    if (!active) {
-      pauseReadReceiptsInTab();
-      let msg = 'Read receipts paused.';
-      if (!persisted) {
-        msg = nextEnabled
-          ? 'Unable to save read-receipt preference; read receipts paused.'
-          : 'Unable to save read-receipt pause; read receipts paused in this tab.';
+    readReceiptGlobalPending = true;
+    try {
+      const data = await fetchJSON('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ global_default: nextEnabled }),
+      });
+      if (!data || !data.read_receipts) {
+        throw new Error('Missing settings response');
       }
-      showThreadFeedback(msg);
-      return;
+      readReceiptsPausedInTab = false;
+      applyReadReceiptSettings(data.read_receipts);
+      showThreadFeedback(nextEnabled ? 'Read receipts default enabled.' : 'Read receipts default paused.');
+    } catch {
+      readReceiptsPausedInTab = true;
+      pauseReadReceiptsInTab();
+      syncReadReceiptsButton();
+      if ($contactPopover && !$contactPopover.hidden && activeConversation) {
+        syncContactPopoverReadReceiptControl($contactPopover, activeConversation.ConversationID);
+      }
+      showThreadFeedback(nextEnabled
+        ? 'Unable to save read-receipt preference; read receipts paused.'
+        : 'Unable to save read-receipt pause; read receipts paused in this tab.');
+    } finally {
+      readReceiptGlobalPending = false;
     }
-    scheduleVisibleReadReceiptCheck(80);
-    showThreadFeedback('Read receipts enabled.');
+  }
+
+  async function setConversationReadReceiptMode(convoId, mode) {
+    const id = String(convoId || '').trim();
+    if (!id || readReceiptOverridePending.has(id)) return;
+    if (mode !== 'default' && mode !== 'on' && mode !== 'off') return;
+    const isOptOut = mode === 'off' || (mode === 'default' && !readReceiptSettings.global_default);
+    if (isOptOut) {
+      readReceiptPausedConvosInTab.add(id);
+      if (activeConvoId === id) pauseReadReceiptsInTab();
+    }
+    readReceiptOverridePending.add(id);
+    if ($contactPopover && !$contactPopover.hidden && activeConversation) {
+      syncContactPopoverReadReceiptControl($contactPopover, activeConversation.ConversationID);
+    }
+    try {
+      const data = await fetchJSON('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conversation_id: id, mode }),
+      });
+      if (!data || !data.read_receipts) {
+        throw new Error('Missing settings response');
+      }
+      readReceiptPausedConvosInTab.delete(id);
+      applyReadReceiptSettings(data.read_receipts);
+      if (mode === 'on') {
+        showThreadFeedback('Read receipts set to Always on for this chat.');
+      } else if (mode === 'off') {
+        showThreadFeedback('Read receipts set to Always off for this chat.');
+      } else {
+        showThreadFeedback('Read receipts reset to default for this chat.');
+      }
+    } catch {
+      if (isOptOut) {
+        readReceiptPausedConvosInTab.add(id);
+        if (activeConvoId === id) pauseReadReceiptsInTab();
+      }
+      showThreadFeedback('Unable to save conversation read-receipt setting.');
+    } finally {
+      readReceiptOverridePending.delete(id);
+      if ($contactPopover && !$contactPopover.hidden && activeConversation) {
+        syncContactPopoverReadReceiptControl($contactPopover, activeConversation.ConversationID);
+      }
+    }
   }
 
   function syncNotificationButton() {
@@ -13719,8 +13937,8 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function canSendVisibleReadReceipts() {
-    if (!readReadReceiptsPreference()) return false;
     if (!activeConvoId || !activeConversation || !activeThreadHasCommitted) return false;
+    if (!readReadReceiptsPreference(activeConvoId)) return false;
     if (document.visibilityState !== 'visible' || !document.hasFocus()) return false;
     return isReadReceiptPlatform(sourcePlatformOf(activeConversation));
   }
@@ -13794,7 +14012,7 @@ html[data-theme="light"] .theme-icon-moon {
       });
     });
 
-    if (!claims.length || !readReadReceiptsPreference()) return;
+    if (!claims.length || !readReadReceiptsPreference(convoId)) return;
     if (activeReadReceiptController) {
       if (activeReadReceiptConvoId === convoId) {
         pendingReadReceiptRecheck = true;
@@ -13822,7 +14040,7 @@ html[data-theme="light"] .theme-icon-moon {
       .then(async res => {
         if (!res.ok) return;
         const data = await res.json().catch(() => null);
-        if (data && readReadReceiptsPreference() && Array.isArray(data.done_ids)) {
+        if (data && readReadReceiptsPreference(convoId) && Array.isArray(data.done_ids)) {
           const doneSet = new Set(data.done_ids);
           batch.forEach(c => {
             if (doneSet.has(c.payload.message_id)) {
@@ -20450,6 +20668,9 @@ html[data-theme="light"] .theme-icon-moon {
       state.whatsappGifSend = nextWhatsAppGifSend;
       state.whatsappAnimatedWebP = nextWhatsAppAnimatedWebP;
       state.editCapabilities = nextEditCaps;
+      if (status.read_receipts) {
+        applyReadReceiptSettings(status.read_receipts);
+      }
       browserOnline = browserReportsOnline();
       applyAppStatus(status);
       const activePlatform = sourcePlatformOf(activeConversation);
@@ -20579,6 +20800,10 @@ html[data-theme="light"] .theme-icon-moon {
       markHealthy();
       parseStreamEvent(evt.data);
       checkStatus();
+    });
+    source.addEventListener('settings', () => {
+      markHealthy();
+      refreshReadReceiptsSettingsFromServer();
     });
     source.addEventListener('conversations', () => {
       markHealthy();
