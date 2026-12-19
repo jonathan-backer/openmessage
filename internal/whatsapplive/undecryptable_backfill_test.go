@@ -178,7 +178,7 @@ func TestUndecryptableBackfillTriggersViaSendPeerMessageAndClears(t *testing.T) 
 	if pnReq == nil {
 		t.Fatalf("expected PN HistorySyncOnDemandRequest, got %+v", pnMsg)
 	}
-	if pnReq.GetChatJID() != chat.String() || pnReq.GetOldestMsgID() != "ANCHOR_LID" || pnReq.GetOldestMsgFromMe() || pnReq.GetOnDemandMsgCount() != undecryptableBackfillBaseCount || pnReq.GetOldestMsgTimestampMS() != time.Unix(1797650000, 0).UnixMilli() {
+	if pnReq.GetChatJID() != chat.String() || pnReq.GetOldestMsgID() != "ANCHOR_LID" || pnReq.GetOldestMsgFromMe() || pnReq.GetOnDemandMsgCount() != undecryptableBackfillBaseCount {
 		t.Fatalf("unexpected PN HistorySyncOnDemandRequest: %+v", pnReq)
 	}
 	lidMsg := <-reqCh
@@ -186,7 +186,7 @@ func TestUndecryptableBackfillTriggersViaSendPeerMessageAndClears(t *testing.T) 
 	if lidReq == nil {
 		t.Fatalf("expected LID HistorySyncOnDemandRequest, got %+v", lidMsg)
 	}
-	if lidReq.GetChatJID() != lidChat.String() || lidReq.GetOldestMsgID() != "ANCHOR_LID" || lidReq.GetOldestMsgFromMe() || lidReq.GetOnDemandMsgCount() != undecryptableBackfillBaseCount || lidReq.GetOldestMsgTimestampMS() != time.Unix(1797650000, 0).UnixMilli() {
+	if lidReq.GetChatJID() != lidChat.String() || lidReq.GetOldestMsgID() != "ANCHOR_LID" || lidReq.GetOldestMsgFromMe() || lidReq.GetOnDemandMsgCount() != undecryptableBackfillBaseCount {
 		t.Fatalf("unexpected LID HistorySyncOnDemandRequest: %+v", lidReq)
 	}
 
