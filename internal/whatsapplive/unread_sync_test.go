@@ -1628,3 +1628,243 @@ func TestPlaceholderAliasMatchesSameSideOnly(t *testing.T) {
 		t.Fatalf("UnreadCount = %d, want 1", convo.UnreadCount)
 	}
 }
+
+func TestLiveInboundReactionsUnreadAndGuards(t *testing.T) {
+	b, store, convChanges, _ := newUnreadSyncTestBridge(t)
+	peer := watypes.NewJID("15552220099", watypes.DefaultUserServer)
+	own := *b.client.Store.ID
+	convID := waConversationID(peer)
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: convID,
+		Name:           "Lisa",
+		LastMessageTS:  1700000000000,
+		UnreadCount:    0,
+		SourcePlatform: "whatsapp",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Seed an outgoing message (already read) and an older read incoming message.
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "whatsapp:wa-out-1",
+		ConversationID: convID,
+		Body:           "look at this",
+		TimestampMS:    1700000001000,
+		IsFromMe:       true,
+		SourcePlatform: "whatsapp",
+		SourceID:       "wa-out-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	prevConvChanges := convChanges.Load()
+
+	// Live non-self reaction on outgoing message marks unread=1 and emits OnConversationsChange.
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "wa-react-in-1",
+			Timestamp:     time.UnixMilli(1700000002000),
+		},
+		Message: &waE2E.Message{
+			ReactionMessage: &waE2E.ReactionMessage{
+				Key:  &waCommon.MessageKey{RemoteJID: proto.String(peer.String()), ID: proto.String("wa-out-1"), FromMe: proto.Bool(true)},
+				Text: proto.String("❤️"),
+			},
+		},
+	})
+	convo, _ := store.GetConversation(convID)
+	if convo.UnreadCount != 1 {
+		t.Fatalf("UnreadCount after non-self reaction = %d, want 1", convo.UnreadCount)
+	}
+	if convChanges.Load() <= prevConvChanges {
+		t.Fatal("expected OnConversationsChange after non-self reaction")
+	}
+
+	// Subsequent self-echo message must NOT overwrite reaction-bumped UnreadCount back to 0 during reconciliation.
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: own, IsFromMe: true},
+			ID:            "wa-out-echo",
+			Timestamp:     time.UnixMilli(1700000003000),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("echo")},
+	})
+	convo, _ = store.GetConversation(convID)
+	if convo.UnreadCount != 1 {
+		t.Fatalf("UnreadCount after self-echo reconciliation = %d, want 1", convo.UnreadCount)
+	}
+
+	// Subsequent live incoming message increments to 2 (reaction + incoming message).
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "wa-in-after-react",
+			Timestamp:     time.UnixMilli(1700000004000),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("nice!")},
+	})
+	convo, _ = store.GetConversation(convID)
+	if convo.UnreadCount != 2 {
+		t.Fatalf("UnreadCount after incoming message = %d, want 2", convo.UnreadCount)
+	}
+
+	// Phone read receipt for the newer message (ts >= reactionTS) clears both regular and reaction unread rows.
+	b.handleReceipt(&waevents.Receipt{
+		MessageSource: watypes.MessageSource{Chat: peer, Sender: own, IsFromMe: true},
+		MessageIDs:    []watypes.MessageID{"wa-in-after-react"},
+		Type:          watypes.ReceiptTypeReadSelf,
+		Timestamp:     time.UnixMilli(1700000005000),
+	})
+	convo, _ = store.GetConversation(convID)
+	if convo.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after ReadSelf on newer message = %d, want 0", convo.UnreadCount)
+	}
+	prevConvChanges = convChanges.Load()
+
+	// Duplicate reaction, removal, self reaction, and HistorySync reaction must NOT mark unread.
+	// Duplicate identical reaction (already ❤️):
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "wa-react-dup",
+			Timestamp:     time.UnixMilli(1700000006000),
+		},
+		Message: &waE2E.Message{
+			ReactionMessage: &waE2E.ReactionMessage{
+				Key:  &waCommon.MessageKey{RemoteJID: proto.String(peer.String()), ID: proto.String("wa-out-1"), FromMe: proto.Bool(true)},
+				Text: proto.String("❤️"),
+			},
+		},
+	})
+	// Removal:
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "wa-react-rem",
+			Timestamp:     time.UnixMilli(1700000007000),
+		},
+		Message: &waE2E.Message{
+			ReactionMessage: &waE2E.ReactionMessage{
+				Key:  &waCommon.MessageKey{RemoteJID: proto.String(peer.String()), ID: proto.String("wa-out-1"), FromMe: proto.Bool(true)},
+				Text: proto.String(""),
+			},
+		},
+	})
+	// Self reaction:
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: own, IsFromMe: true},
+			ID:            "wa-react-self",
+			Timestamp:     time.UnixMilli(1700000008000),
+		},
+		Message: &waE2E.Message{
+			ReactionMessage: &waE2E.ReactionMessage{
+				Key:  &waCommon.MessageKey{RemoteJID: proto.String(peer.String()), ID: proto.String("wa-out-1"), FromMe: proto.Bool(true)},
+				Text: proto.String("👍"),
+			},
+		},
+	})
+	// HistorySync reaction:
+	b.handleMessageWithoutIngress(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "wa-react-hist",
+			Timestamp:     time.UnixMilli(1700000009000),
+		},
+		Message: &waE2E.Message{
+			ReactionMessage: &waE2E.ReactionMessage{
+				Key:  &waCommon.MessageKey{RemoteJID: proto.String(peer.String()), ID: proto.String("wa-out-1"), FromMe: proto.Bool(true)},
+				Text: proto.String("🎉"),
+			},
+		},
+	})
+	convo, _ = store.GetConversation(convID)
+	if convo.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after duplicate/removal/self/historySync reactions = %d, want 0", convo.UnreadCount)
+	}
+	if got := convChanges.Load() - prevConvChanges; got != 0 {
+		t.Fatalf("expected 0 OnConversationsChange calls, got %d", got)
+	}
+
+	// New live non-self reaction marks unread=1, and MarkConversationReadUpTo clears both unread_count and whatsapp_read_state.
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "wa-react-in-2",
+			Timestamp:     time.UnixMilli(1700000010000),
+		},
+		Message: &waE2E.Message{
+			ReactionMessage: &waE2E.ReactionMessage{
+				Key:  &waCommon.MessageKey{RemoteJID: proto.String(peer.String()), ID: proto.String("wa-out-1"), FromMe: proto.Bool(true)},
+				Text: proto.String("😂"),
+			},
+		},
+	})
+	if convo, _ = store.GetConversation(convID); convo.UnreadCount != 1 {
+		t.Fatalf("UnreadCount after live reaction 2 = %d, want 1", convo.UnreadCount)
+	}
+	if err := store.MarkConversationReadUpTo(convID, 1700000004000); err != nil {
+		t.Fatal(err)
+	}
+	if convo, _ = store.GetConversation(convID); convo.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after MarkConversationReadUpTo = %d, want 0", convo.UnreadCount)
+	}
+	// Another self-echo reconciles to 0 (trigger cleaned up whatsapp_read_state).
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: own, IsFromMe: true},
+			ID:            "wa-out-echo-2",
+			Timestamp:     time.UnixMilli(1700000011000),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("done")},
+	})
+	if convo, _ = store.GetConversation(convID); convo.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after post-clear reconciliation = %d, want 0", convo.UnreadCount)
+	}
+
+	// Subsequent reaction on the same message advances reaction_ts so an earlier message's ReadSelf does not clear it.
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "wa-react-in-3",
+			Timestamp:     time.UnixMilli(1700000012000),
+		},
+		Message: &waE2E.Message{
+			ReactionMessage: &waE2E.ReactionMessage{
+				Key:  &waCommon.MessageKey{RemoteJID: proto.String(peer.String()), ID: proto.String("wa-out-1"), FromMe: proto.Bool(true)},
+				Text: proto.String("😮"),
+			},
+		},
+	})
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "wa-in-mid",
+			Timestamp:     time.UnixMilli(1700000013000),
+		},
+		Message: &waE2E.Message{Conversation: strPtr("mid")},
+	})
+	b.handleMessage(&waevents.Message{
+		Info: watypes.MessageInfo{
+			MessageSource: watypes.MessageSource{Chat: peer, Sender: peer},
+			ID:            "wa-react-in-4",
+			Timestamp:     time.UnixMilli(1700000015000),
+		},
+		Message: &waE2E.Message{
+			ReactionMessage: &waE2E.ReactionMessage{
+				Key:  &waCommon.MessageKey{RemoteJID: proto.String(peer.String()), ID: proto.String("wa-out-1"), FromMe: proto.Bool(true)},
+				Text: proto.String("🔥"),
+			},
+		},
+	})
+	b.handleReceipt(&waevents.Receipt{
+		MessageSource: watypes.MessageSource{Chat: peer, Sender: own, IsFromMe: true},
+		MessageIDs:    []watypes.MessageID{"wa-in-mid"},
+		Type:          watypes.ReceiptTypeReadSelf,
+		Timestamp:     time.UnixMilli(1700000016000),
+	})
+	if convo, _ = store.GetConversation(convID); convo.UnreadCount != 1 {
+		t.Fatalf("UnreadCount after ReadSelf for older mid message = %d, want 1 (latest reaction at 1700000015000 must remain unread)", convo.UnreadCount)
+	}
+}

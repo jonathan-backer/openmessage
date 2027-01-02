@@ -14590,7 +14590,7 @@ html[data-theme="light"] .theme-icon-moon {
   function newestTimeOnScreen() {
     const viewRect = visibleThreadRect();
     if (!viewRect) return 0;
-    const nodes = [...$messagesArea.querySelectorAll('.msg.received[data-msg-id]')];
+    const nodes = [...$messagesArea.querySelectorAll('.msg[data-msg-id]')];
     const timeOf = msgEl => Number(msgEl?._renderedMessage?.TimestampMS || 0);
     const lowest = nodes.findLastIndex(msgEl => isMessageOnScreen(msgEl, viewRect));
     const ms = timeOf(nodes[lowest]);
@@ -16170,7 +16170,9 @@ html[data-theme="light"] .theme-icon-moon {
       }
     }
 
-    patchMessageReactions(msgEl);
+    if (patchMessageReactions(msgEl) && seenInChat && !seenInChat.busy) {
+      seenInChat.sentMS = 0;
+    }
 
     const nextTimeHTML = messageTimeInnerHTML(message);
     if (nextTimeHTML !== (timeEl.dataset.lastTimeHtml || '')) {
@@ -16203,9 +16205,9 @@ html[data-theme="light"] .theme-icon-moon {
   }
 
   function patchMessageReactions(msgEl) {
-    if (!msgEl) return;
+    if (!msgEl) return false;
     const html = messageReactionsInnerHTML(msgEl._renderedMessage);
-    if (html === (msgEl.dataset.lastReactionsHtml || '')) return;
+    if (html === (msgEl.dataset.lastReactionsHtml || '')) return false;
     let row = msgEl.querySelector(':scope > .msg-reactions');
     if (html) {
       if (!row) {
@@ -16218,6 +16220,7 @@ html[data-theme="light"] .theme-icon-moon {
       row?.remove();
     }
     msgEl.dataset.lastReactionsHtml = html;
+    return true;
   }
 
   function buildThreadMessageNode(message, context, model = threadMessageRenderModel(message, context)) {
@@ -22168,7 +22171,15 @@ html[data-theme="light"] .theme-icon-moon {
       if (activeConversation) {
         const refreshedActive = convos.find(c => c.ConversationID === activeConversation.ConversationID);
         if (refreshedActive) {
+          const prevUnread = activeConversation.UnreadCount || 0;
           activeConversation = refreshedActive;
+          if (seenInChat) {
+            if (!(refreshedActive.UnreadCount > 0)) {
+              if (!seenInChat.busy) seenInChat.sentMS = 0;
+            } else if (prevUnread === 0 && !seenInChat.busy) {
+              seenInChat.sentMS = 0;
+            }
+          }
           // The thread may have been drawn before the list knew of a new message.
           if (refreshedActive.UnreadCount > 0) scheduleSeenCheck(80);
           if (activeConvoId === refreshedActive.ConversationID) {

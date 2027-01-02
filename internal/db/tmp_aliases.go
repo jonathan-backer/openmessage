@@ -1619,6 +1619,17 @@ func (s *Store) storeGoogleMessageAndReconcileTx(tx *sql.Tx, m *Message, wireTmp
 			return nil, err
 		}
 	}
+	if isLive && !state.SavedReplay && state.Existed && beforeMsg != nil && beforeMsg.ConversationID == mToStore.ConversationID {
+		added, rerr := hasNewNonSelfGoogleReactionTx(tx, mToStore.ConversationID, beforeMsg.Reactions, mToStore.Reactions)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if added {
+			if err := markConversationReactionUnreadTx(tx, mToStore.ConversationID, mToStore.TimestampMS, 0); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	nowMS := time.Now().UnixMilli()
 	if !m.IsFromMe && isCanonicalID {

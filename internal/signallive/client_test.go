@@ -3911,3 +3911,162 @@ func TestHandleSentMessageClearsUnreadOnlyWhenAtLeastAsNewAsConversation(t *test
 		t.Fatalf("OnReadReceiptCandidate calls = %d, want 0 (local unread clearing must not emit read receipts)", receiptCandidates)
 	}
 }
+
+func TestSignalReactionUnreadAndGuards(t *testing.T) {
+	store, err := db.New(filepath.Join(t.TempDir(), "messages.db"))
+	if err != nil {
+		t.Fatalf("db.New(): %v", err)
+	}
+	defer store.Close()
+
+	const account = "+15551230000"
+	const peer = "+15551234567"
+	const conversationID = "signal:" + peer
+
+	convChanges := 0
+	b := &Bridge{
+		account:   account,
+		connected: true,
+		configDir: t.TempDir(),
+		store:     store,
+		logger:    zerolog.Nop(),
+		callbacks: Callbacks{
+			OnConversationsChange: func() { convChanges++ },
+		},
+	}
+
+	if err := store.UpsertConversation(&db.Conversation{
+		ConversationID: conversationID,
+		Name:           "Taylor",
+		LastMessageTS:  1000,
+		UnreadCount:    0,
+		SourcePlatform: "signal",
+		Participants:   "[]",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertMessage(&db.Message{
+		MessageID:      "signal:1000",
+		ConversationID: conversationID,
+		SenderName:     "Me",
+		SenderNumber:   account,
+		Body:           "my photo",
+		TimestampMS:    1000,
+		IsFromMe:       true,
+		Status:         "sent",
+		SourcePlatform: "signal",
+		SourceID:       "1000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Live inbound reaction from peer marks unread=1 and emits OnConversationsChange.
+	if err := b.handleDataMessage(account, &signalEnvelope{
+		Source:                  peer,
+		Timestamp:               2000,
+		ServerReceivedTimestamp: 2000,
+		DataMessage: &signalDataMessage{
+			Timestamp: 2000,
+			Reaction: &signalReaction{
+				Emoji:               "❤️",
+				TargetAuthor:        account,
+				TargetSentTimestamp: 1000,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("handleDataMessage(reaction): %v", err)
+	}
+	convo, _ := store.GetConversation(conversationID)
+	if convo.UnreadCount != 1 {
+		t.Fatalf("UnreadCount after peer reaction = %d, want 1", convo.UnreadCount)
+	}
+	if convChanges != 1 {
+		t.Fatalf("OnConversationsChange = %d, want 1", convChanges)
+	}
+
+	// Viewing the message clears unread back to 0.
+	if err := store.MarkConversationReadUpTo(conversationID, 1000); err != nil {
+		t.Fatal(err)
+	}
+	convo, _ = store.GetConversation(conversationID)
+	if convo.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after MarkConversationReadUpTo = %d, want 0", convo.UnreadCount)
+	}
+
+	// Duplicate reaction replay must not mark unread.
+	if err := b.handleDataMessage(account, &signalEnvelope{
+		Source:                  peer,
+		Timestamp:               2001,
+		ServerReceivedTimestamp: 2001,
+		DataMessage: &signalDataMessage{
+			Timestamp: 2001,
+			Reaction: &signalReaction{
+				Emoji:               "❤️",
+				TargetAuthor:        account,
+				TargetSentTimestamp: 1000,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("handleDataMessage(duplicate reaction): %v", err)
+	}
+	// Reaction removal must not mark unread.
+	if err := b.handleDataMessage(account, &signalEnvelope{
+		Source:                  peer,
+		Timestamp:               2002,
+		ServerReceivedTimestamp: 2002,
+		DataMessage: &signalDataMessage{
+			Timestamp: 2002,
+			Reaction: &signalReaction{
+				Emoji:               "❤️",
+				TargetAuthor:        account,
+				TargetSentTimestamp: 1000,
+				IsRemove:            true,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("handleDataMessage(remove reaction): %v", err)
+	}
+	// Self reaction via SyncMessage.SentMessage must not mark unread.
+	if err := b.handleSentMessage(account, &signalEnvelope{
+		Source:                  account,
+		Timestamp:               2003,
+		ServerReceivedTimestamp: 2003,
+		SyncMessage: &signalSyncMessage{
+			SentMessage: &signalSentMessage{
+				Timestamp:   2003,
+				Destination: peer,
+				Reaction: &signalReaction{
+					Emoji:               "👍",
+					TargetAuthor:        account,
+					TargetSentTimestamp: 1000,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("handleSentMessage(self reaction): %v", err)
+	}
+	// Self reaction via DataMessage must not mark unread.
+	if err := b.handleDataMessage(account, &signalEnvelope{
+		Source:                  account,
+		Timestamp:               2004,
+		ServerReceivedTimestamp: 2004,
+		DataMessage: &signalDataMessage{
+			Timestamp: 2004,
+			Reaction: &signalReaction{
+				Emoji:               "🔥",
+				TargetAuthor:        account,
+				TargetSentTimestamp: 1000,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("handleDataMessage(self reaction): %v", err)
+	}
+
+	convo, _ = store.GetConversation(conversationID)
+	if convo.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after duplicate/removal/self reactions = %d, want 0", convo.UnreadCount)
+	}
+	if convChanges != 1 {
+		t.Fatalf("OnConversationsChange = %d, want 1", convChanges)
+	}
+}

@@ -182,7 +182,7 @@ func (h *EventHandler) handleMessage(evt *libgm.WrappedMessage) {
 	// iMessage tapbacks (e.g. `Loved "see you then"`) arrive from iPhones as
 	// plain SMS/RCS text. Convert them into an emoji reaction on the message
 	// they refer to instead of storing them as a separate message.
-	if applied, err := h.Store.ApplyTapback(dbMsg); err != nil {
+	if applied, err := h.Store.ApplyLiveTapback(dbMsg, !evt.IsOld); err != nil {
 		h.Logger.Warn().Err(err).Str("msg_id", dbMsg.MessageID).Msg("Failed to apply tapback")
 	} else if applied {
 		h.Logger.Debug().Str("msg_id", dbMsg.MessageID).Str("conv_id", dbMsg.ConversationID).Msg("Applied tapback as reaction")

@@ -601,3 +601,59 @@ test('with the older store the page sends up_to_ms when a message is seen', asyn
   expect(Math.max(...times(marks))).toBe(at);
   expect(await sentReceipts(request)).toEqual([]);
 });
+
+test('viewing a reacted sent message or newly reacted already-seen message sends mark-read', async ({ page, request }) => {
+  await page.route('**/api/status', async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), v2_primary: false } });
+  });
+  await page.reload();
+  await openChat(page, david);
+  const davidConvID = (await storedChat(request, david)).ConversationID;
+  const sent = await receive(request, david, { is_from_me: true, body: 'Outgoing photo', sender_name: 'Me', sender_number: '' });
+  await expect(message(page, sent.id)).toBeInViewport();
+
+  let mockUnread = 1;
+  let mockReactions = JSON.stringify([{ emoji: '❤️', count: 1, actors: ['434'] }]);
+  await page.route(url => url.pathname === '/api/conversations', async route => {
+    const response = await route.fetch();
+    const list = await response.json();
+    for (const c of list) {
+      if (c.ConversationID === davidConvID) c.UnreadCount = mockUnread;
+    }
+    await route.fulfill({ response, json: list });
+  });
+  await page.route(url => url.pathname === `/api/conversations/${encodeURIComponent(davidConvID)}/messages`, async route => {
+    const response = await route.fetch();
+    const msgs = await response.json();
+    const target = msgs.find(m => m.MessageID === sent.id);
+    if (target && mockReactions) target.Reactions = mockReactions;
+    await route.fulfill({ response, json: msgs });
+  });
+
+  const marks = [];
+  await page.route('**/api/mark-read', async route => {
+    const payload = route.request().postDataJSON();
+    marks.push(payload);
+    if (payload.conversation_id === davidConvID) mockUnread = 0;
+    await route.fulfill({ status: 200, json: { success: true } });
+  });
+
+  // Trigger SSE conversations refresh (via an unrelated chat event) while david's newest on-screen
+  // message is an outgoing .msg.sent message with UnreadCount=1.
+  await receive(request, taylor);
+  await expect.poll(() => times(marks)).toContain(sent.at);
+  await expect.poll(() => mockUnread).toBe(0);
+
+  // Sync the browser's activeConversation.UnreadCount=0, then simulate a second reaction
+  // on the exact same already-seen message (same TimestampMS).
+  await receive(request, taylor);
+  await expect(unread(page, david)).toHaveCount(0);
+
+  mockUnread = 1;
+  mockReactions = JSON.stringify([{ emoji: '😂', count: 1, actors: ['434'] }]);
+  const beforeCount = marks.filter(m => m.conversation_id === davidConvID && m.up_to_ms === sent.at).length;
+  await receive(request, taylor);
+  await expect.poll(() => marks.filter(m => m.conversation_id === davidConvID && m.up_to_ms === sent.at).length).toBe(beforeCount + 1);
+  await expect.poll(() => mockUnread).toBe(0);
+});

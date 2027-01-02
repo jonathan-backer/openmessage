@@ -3285,6 +3285,18 @@ func (b *Bridge) applyReactionToConversation(conversationID string, reaction *si
 	if err != nil || !changed {
 		return err
 	}
+	isSelf := strings.TrimSpace(actorID) == "" ||
+		strings.EqualFold(strings.TrimSpace(actorID), "me") ||
+		addressesMatch(actorID, account) ||
+		addressesMatch(actorID, b.resolveContactAddress(account))
+	if !isSelf && !reaction.IsRemove && strings.TrimSpace(reaction.Emoji) != "" {
+		if err := b.store.IncrementConversationUnread(targetMessage.ConversationID); err != nil {
+			return err
+		}
+		if b.callbacks.OnConversationsChange != nil {
+			b.callbacks.OnConversationsChange()
+		}
+	}
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(targetMessage.ConversationID)
 	}
@@ -3759,6 +3771,23 @@ func updateStoredReactions(existingJSON, actorID, emoji string) (string, bool, e
 	emoji = strings.TrimSpace(emoji)
 	changed := false
 
+	if actorID != "" && emoji != "" {
+		alreadyExact := false
+		otherEmoji := false
+		for _, r := range reactions {
+			if reactionActorIndex(r.Actors, actorID) >= 0 {
+				if strings.TrimSpace(r.Emoji) == emoji {
+					alreadyExact = true
+				} else {
+					otherEmoji = true
+				}
+			}
+		}
+		if alreadyExact && !otherEmoji {
+			return existingJSON, false, nil
+		}
+	}
+
 	if actorID != "" {
 		for i := range reactions {
 			if idx := reactionActorIndex(reactions[i].Actors, actorID); idx >= 0 {
@@ -3823,6 +3852,9 @@ func updateStoredReactions(existingJSON, actorID, emoji string) (string, bool, e
 	data, err := json.Marshal(reactions)
 	if err != nil {
 		return "", false, err
+	}
+	if string(data) == strings.TrimSpace(existingJSON) {
+		return existingJSON, false, nil
 	}
 	return string(data), true, nil
 }

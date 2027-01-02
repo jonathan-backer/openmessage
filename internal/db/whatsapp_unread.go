@@ -154,6 +154,56 @@ func (s *Store) applyWhatsAppUnreadOnStoreTx(tx *sql.Tx, m *Message, msgExists, 
 	return nil
 }
 
+// MarkWhatsAppReactionUnread ensures the target message's conversation has
+// unread_count >= 1 when a live non-self reaction is applied to an already-read
+// or outgoing message, recording an unread marker in whatsapp_read_state so
+// subsequent reconciliations preserve the reaction unread state.
+func (s *Store) MarkWhatsAppReactionUnread(messageID string, reactionTS int64) (bool, error) {
+	if strings.TrimSpace(messageID) == "" {
+		return false, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var convID string
+	err = tx.QueryRow(`SELECT conversation_id FROM messages WHERE message_id = ? LIMIT 1`, messageID).Scan(&convID)
+	if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(convID) == "" {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	atMS := reactionTS
+	if atMS <= 0 {
+		atMS = time.Now().UnixMilli()
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO whatsapp_read_state (message_id, unread, at_ms, reaction_ts)
+		VALUES (?, 1, ?, ?)
+		ON CONFLICT(message_id) DO UPDATE SET
+			unread = 1,
+			at_ms = excluded.at_ms,
+			reaction_ts = excluded.reaction_ts
+		WHERE whatsapp_read_state.unread = 0
+		   OR (whatsapp_read_state.reaction_ts > 0 AND excluded.reaction_ts > whatsapp_read_state.reaction_ts)
+	`, messageID, atMS, atMS); err != nil {
+		return false, err
+	}
+
+	changed, err := reconcileConversationUnreadCountTx(tx, convID)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return changed, nil
+}
+
 // ApplyWhatsAppSelfReadReceipt removes whatsapp_read_state rows for stored
 // messages, records unread=0 markers for messages that have not arrived yet,
 // prunes expired unread=0 rows, and reconciles each involved conversation's
@@ -176,15 +226,20 @@ func (s *Store) ApplyWhatsAppSelfReadReceipt(messageIDs []string) (bool, error) 
 	}
 
 	involvedConvs := make(map[string]struct{})
+	maxReadTSByConv := make(map[string]int64)
 	for _, msgID := range uniqueIDs {
 		var convID string
-		err := tx.QueryRow(`SELECT conversation_id FROM messages WHERE message_id = ? LIMIT 1`, msgID).Scan(&convID)
+		var msgTS int64
+		err := tx.QueryRow(`SELECT conversation_id, timestamp_ms FROM messages WHERE message_id = ? LIMIT 1`, msgID).Scan(&convID, &msgTS)
 		if err == nil {
 			if _, err := tx.Exec(`DELETE FROM whatsapp_read_state WHERE message_id = ?`, msgID); err != nil {
 				return false, err
 			}
 			if convID != "" {
 				involvedConvs[convID] = struct{}{}
+				if msgTS > maxReadTSByConv[convID] {
+					maxReadTSByConv[convID] = msgTS
+				}
 			}
 			continue
 		}
@@ -198,6 +253,25 @@ func (s *Store) ApplyWhatsAppSelfReadReceipt(messageIDs []string) (bool, error) 
 				unread = 0,
 				at_ms = excluded.at_ms
 		`, msgID, nowMS); err != nil {
+			return false, err
+		}
+	}
+
+	for convID, maxTS := range maxReadTSByConv {
+		if maxTS <= 0 {
+			continue
+		}
+		if _, err := tx.Exec(`
+			DELETE FROM whatsapp_read_state
+			WHERE unread = 1
+			  AND reaction_ts > 0
+			  AND reaction_ts <= ?
+			  AND EXISTS (
+				SELECT 1 FROM messages m
+				WHERE m.message_id = whatsapp_read_state.message_id
+				  AND m.conversation_id = ?
+			  )
+		`, maxTS, convID); err != nil {
 			return false, err
 		}
 	}

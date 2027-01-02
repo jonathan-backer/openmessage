@@ -562,3 +562,118 @@ func TestMarkReadUpToOnLegacyPrimary(t *testing.T) {
 		})
 	}
 }
+
+func TestMarkReadUpToOnLegacyPrimary_GoogleReactionAdvance(t *testing.T) {
+	legacy, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = legacy.Close() })
+
+	if err := legacy.UpsertConversation(&db.Conversation{
+		ConversationID: "c1",
+		Name:           "Lisa",
+		Participants:   `[{"name":"Lisa","id":"434"},{"name":"Me","id":"433","is_me":true}]`,
+		LastMessageTS:  1000,
+		UnreadCount:    0,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.UpsertMessage(&db.Message{
+		MessageID:      "18921",
+		ConversationID: "c1",
+		Body:           "photo",
+		IsFromMe:       true,
+		TimestampMS:    1000,
+		Status:         "OUTGOING_COMPLETE",
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Google delivering a live reaction on outgoing message 18921 (ts=1000)
+	// followed by a Google Conversation snapshot at reaction time 2000.
+	if _, err := legacy.StoreGoogleLiveMessageAndReconcile(&db.Message{
+		MessageID:      "18921",
+		ConversationID: "c1",
+		Body:           "photo",
+		IsFromMe:       true,
+		TimestampMS:    1000,
+		Status:         "OUTGOING_COMPLETE",
+		Reactions:      `[{"emoji":"❤️","count":1,"actors":["434"]}]`,
+		SourcePlatform: "sms",
+	}, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.ApplyConversationSnapshot(&db.Conversation{
+		ConversationID: "c1",
+		Name:           "Lisa",
+		Participants:   `[{"name":"Lisa","id":"434"},{"name":"Me","id":"433","is_me":true}]`,
+		LastMessageTS:  2000,
+		UnreadCount:    1,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := APIHandlerWithOptions(legacy, nil, zerolog.Nop(), nil, APIOptions{})
+
+	// Seeing only an older timestamp (< 1000) must leave unread_count=1.
+	code, _ := postJSONTo(t, handler, "/api/mark-read", `{"conversation_id":"c1","up_to_ms":500}`)
+	if code != http.StatusOK {
+		t.Fatalf("status(500) = %d, want 200", code)
+	}
+	if c, _ := legacy.GetConversation("c1"); c.UnreadCount != 1 {
+		t.Fatalf("UnreadCount after up_to_ms=500 = %d, want 1", c.UnreadCount)
+	}
+
+	// Seeing the reacted outgoing message (up_to_ms=1000) clears unread_count=0 even though last_message_ts=2000.
+	code, _ = postJSONTo(t, handler, "/api/mark-read", `{"conversation_id":"c1","up_to_ms":1000}`)
+	if code != http.StatusOK {
+		t.Fatalf("status(1000) = %d, want 200", code)
+	}
+	if c, _ := legacy.GetConversation("c1"); c.UnreadCount != 0 {
+		t.Fatalf("UnreadCount after up_to_ms=1000 = %d, want 0", c.UnreadCount)
+	}
+
+	// If another unsynced snapshot advances last_message_ts past the reaction (3000 > 2000),
+	// up_to_ms=1000 must still preserve unread_count.
+	if _, err := legacy.StoreGoogleLiveMessageAndReconcile(&db.Message{
+		MessageID:      "18921",
+		ConversationID: "c1",
+		Body:           "photo",
+		IsFromMe:       true,
+		TimestampMS:    1000,
+		Status:         "OUTGOING_COMPLETE",
+		Reactions:      `[{"emoji":"😂","count":1,"actors":["434"]}]`,
+		SourcePlatform: "sms",
+	}, "", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.ApplyConversationSnapshot(&db.Conversation{
+		ConversationID: "c1",
+		Name:           "Lisa",
+		LastMessageTS:  2000,
+		UnreadCount:    1,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.ApplyConversationSnapshot(&db.Conversation{
+		ConversationID: "c1",
+		Name:           "Lisa",
+		LastMessageTS:  3000,
+		UnreadCount:    1,
+		SourcePlatform: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, _ = postJSONTo(t, handler, "/api/mark-read", `{"conversation_id":"c1","up_to_ms":1000}`)
+	if code != http.StatusOK {
+		t.Fatalf("status(1000 with newer snapshot) = %d, want 200", code)
+	}
+	if c, _ := legacy.GetConversation("c1"); c.UnreadCount != 1 {
+		t.Fatalf("UnreadCount after newer unsynced snapshot = %d, want 1", c.UnreadCount)
+	}
+}

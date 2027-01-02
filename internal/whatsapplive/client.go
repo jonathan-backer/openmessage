@@ -3391,7 +3391,7 @@ func (b *Bridge) handleLegacyMessageWithOptions(evt *waevents.Message, chatJID w
 	if evt.Info.IsGroup && b.shouldSuppressLeftGroup(waConversationID(chatJID)) {
 		return nil
 	}
-	if b.handleReactionMessage(evt) {
+	if b.handleReactionMessageWithOptions(evt, opts.fromHistorySync) {
 		return nil
 	}
 	if b.handleProtocolMessage(evt) {
@@ -3512,6 +3512,10 @@ func (b *Bridge) storeWhatsAppMessageAndUpdateUnread(msg *db.Message, chatJID wa
 }
 
 func (b *Bridge) handleReactionMessage(evt *waevents.Message) bool {
+	return b.handleReactionMessageWithOptions(evt, false)
+}
+
+func (b *Bridge) handleReactionMessageWithOptions(evt *waevents.Message, fromHistorySync bool) bool {
 	reaction := extractReactionMessage(evt.Message)
 	if reaction == nil {
 		return false
@@ -3533,8 +3537,9 @@ func (b *Bridge) handleReactionMessage(evt *waevents.Message) bool {
 	}
 
 	actorID := b.reactionActorID(evt)
+	emoji := strings.TrimSpace(reaction.GetText())
 	changed, err := b.store.UpdateMessageReactions(msg.MessageID, func(stored string) (string, bool, error) {
-		return updateStoredReactions(stored, actorID, reaction.GetText())
+		return updateStoredReactions(stored, actorID, emoji)
 	})
 	if err != nil {
 		b.logger.Warn().Err(err).Str("target_msg_id", targetID).Msg("Failed to store WhatsApp reaction update")
@@ -3543,6 +3548,18 @@ func (b *Bridge) handleReactionMessage(evt *waevents.Message) bool {
 	if !changed {
 		return true
 	}
+
+	isSelf := evt.Info.IsFromMe || (!evt.Info.Sender.IsEmpty() && b.matchesAnyJID(b.ownIdentityJIDs(), evt.Info.Sender))
+	chatJID := b.normalizeConversationJID(evt.Info.Chat)
+	if !fromHistorySync && !isSelf && emoji != "" && shouldCountWhatsAppUnread(chatJID) {
+		unreadChanged, uerr := b.store.MarkWhatsAppReactionUnread(msg.MessageID, evt.Info.Timestamp.UnixMilli())
+		if uerr != nil {
+			b.logger.Warn().Err(uerr).Str("target_msg_id", targetID).Msg("Failed to mark WhatsApp reaction unread")
+		} else if unreadChanged && b.callbacks.OnConversationsChange != nil {
+			b.callbacks.OnConversationsChange()
+		}
+	}
+
 	if b.callbacks.OnMessagesChange != nil {
 		b.callbacks.OnMessagesChange(msg.ConversationID)
 	}
@@ -8016,6 +8033,23 @@ func updateStoredReactions(existingJSON, actorID, emoji string) (string, bool, e
 	emoji = strings.TrimSpace(emoji)
 	changed := false
 
+	if actorID != "" && emoji != "" {
+		alreadyExact := false
+		otherEmoji := false
+		for _, r := range reactions {
+			if reactionActorIndex(r.Actors, actorID) >= 0 {
+				if strings.TrimSpace(r.Emoji) == emoji {
+					alreadyExact = true
+				} else {
+					otherEmoji = true
+				}
+			}
+		}
+		if alreadyExact && !otherEmoji {
+			return existingJSON, false, nil
+		}
+	}
+
 	if actorID != "" {
 		for i := range reactions {
 			if idx := reactionActorIndex(reactions[i].Actors, actorID); idx >= 0 {
@@ -8080,6 +8114,9 @@ func updateStoredReactions(existingJSON, actorID, emoji string) (string, bool, e
 	data, err := json.Marshal(reactions)
 	if err != nil {
 		return "", false, err
+	}
+	if string(data) == strings.TrimSpace(existingJSON) {
+		return existingJSON, false, nil
 	}
 	return string(data), true, nil
 }

@@ -92,6 +92,13 @@ func isTapbackSourcePlatform(platform string) bool {
 // isn't a tapback, isn't from an SMS/iMessage source platform, or no matching
 // target message can be found.
 func (s *Store) ApplyTapback(m *Message) (bool, error) {
+	return s.ApplyLiveTapback(m, false)
+}
+
+// ApplyLiveTapback behaves like ApplyTapback and, when isLive is true and a
+// non-self, non-removal tapback changes the target message's reactions, marks
+// the conversation unread.
+func (s *Store) ApplyLiveTapback(m *Message, isLive bool) (bool, error) {
 	if m == nil || !isTapbackSourcePlatform(m.SourcePlatform) {
 		return false, nil
 	}
@@ -99,7 +106,13 @@ func (s *Store) ApplyTapback(m *Message) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	target, err := s.findTapbackTarget(m.ConversationID, tb.Quoted, m.TimestampMS, tb.Truncated)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	target, err := findTapbackTargetExec(tx, m.ConversationID, tb.Quoted, m.TimestampMS, tb.Truncated)
 	if err != nil {
 		return false, err
 	}
@@ -117,9 +130,17 @@ func (s *Store) ApplyTapback(m *Message) (bool, error) {
 		return false, err
 	}
 	if changed {
-		if _, err := s.db.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, next, target.MessageID); err != nil {
+		if _, err := tx.Exec(`UPDATE messages SET reactions = ? WHERE message_id = ?`, next, target.MessageID); err != nil {
 			return false, err
 		}
+		if isLive && !m.IsFromMe && !tb.Remove {
+			if err := markConversationReactionUnreadTx(tx, m.ConversationID, target.TimestampMS, m.TimestampMS); err != nil {
+				return false, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
 	}
 	return true, nil
 }
@@ -128,6 +149,10 @@ func (s *Store) ApplyTapback(m *Message) (bool, error) {
 // message in the conversation (at or before the tapback) whose body equals the
 // quoted text, or — for truncated quotes — starts with it.
 func (s *Store) findTapbackTarget(conversationID, quoted string, beforeTS int64, truncated bool) (*Message, error) {
+	return findTapbackTargetExec(s.db, conversationID, quoted, beforeTS, truncated)
+}
+
+func findTapbackTargetExec(exec sqlExecer, conversationID, quoted string, beforeTS int64, truncated bool) (*Message, error) {
 	quoted = strings.TrimSpace(quoted)
 	// iMessage truncates long quotes with an ellipsis; for those, strip the
 	// trailing ellipsis/period so the remaining text can prefix-match the
@@ -140,8 +165,8 @@ func (s *Store) findTapbackTarget(conversationID, quoted string, beforeTS int64,
 	if quoted == "" {
 		return nil, nil
 	}
-	rows, err := s.db.Query(
-		`SELECT message_id, body, reactions FROM messages
+	rows, err := exec.Query(
+		`SELECT message_id, body, reactions, timestamp_ms FROM messages
 		 WHERE conversation_id = ? AND timestamp_ms <= ? AND TRIM(body) != ''
 		 ORDER BY timestamp_ms DESC LIMIT 200`,
 		conversationID, beforeTS,
@@ -152,7 +177,8 @@ func (s *Store) findTapbackTarget(conversationID, quoted string, beforeTS int64,
 	defer rows.Close()
 	for rows.Next() {
 		var id, body, reactions string
-		if err := rows.Scan(&id, &body, &reactions); err != nil {
+		var ts int64
+		if err := rows.Scan(&id, &body, &reactions, &ts); err != nil {
 			return nil, err
 		}
 		b := strings.TrimSpace(body)
@@ -161,7 +187,7 @@ func (s *Store) findTapbackTarget(conversationID, quoted string, beforeTS int64,
 		// converting a real typed message like `Loved "hello"` into a reaction
 		// just because some earlier message happened to start with "hello".
 		if b == quoted || (truncated && strings.HasPrefix(b, quoted)) {
-			return &Message{MessageID: id, Body: body, Reactions: reactions}, nil
+			return &Message{MessageID: id, Body: body, Reactions: reactions, TimestampMS: ts}, nil
 		}
 	}
 	return nil, rows.Err()

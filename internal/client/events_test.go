@@ -1463,7 +1463,7 @@ func TestHandleMessage_LiveIncomingUnreadOrderingAndGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("outgoing messages, protocol notices, empty stubs, and tapbacks do not mark unread", func(t *testing.T) {
+	t.Run("outgoing messages, protocol notices, and empty stubs do not mark unread", func(t *testing.T) {
 		store, err := db.New(":memory:")
 		if err != nil {
 			t.Fatal(err)
@@ -1476,16 +1476,6 @@ func TestHandleMessage_LiveIncomingUnreadOrderingAndGuards(t *testing.T) {
 			Name:           "Lisa Marino",
 			LastMessageTS:  1000,
 			UnreadCount:    0,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.UpsertMessage(&db.Message{
-			MessageID:      "orig-1",
-			ConversationID: convID,
-			Body:           "see you at 5",
-			IsFromMe:       true,
-			TimestampMS:    1000,
-			SourcePlatform: "sms",
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -1514,8 +1504,6 @@ func TestHandleMessage_LiveIncomingUnreadOrderingAndGuards(t *testing.T) {
 		h.Handle(mkIncoming(convID, "tomb-2", "Switched to Text", 4000, false, gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_TEXT))
 		// Empty stub
 		h.Handle(mkIncoming(convID, "stub-1", "", 5000, false, gmproto.MessageStatusType_INCOMING_COMPLETE))
-		// Tapback-only message
-		h.Handle(mkIncoming(convID, "tap-1", `Loved "see you at 5"`, 6000, false, gmproto.MessageStatusType_INCOMING_COMPLETE))
 
 		convo, err := store.GetConversation(convID)
 		if err != nil {
@@ -1523,6 +1511,250 @@ func TestHandleMessage_LiveIncomingUnreadOrderingAndGuards(t *testing.T) {
 		}
 		if convo.UnreadCount != 0 {
 			t.Fatalf("after non-unread events: UnreadCount=%d, want 0", convo.UnreadCount)
+		}
+	})
+}
+
+func TestHandleMessage_LiveReactionsUnreadAndGuards(t *testing.T) {
+	const convID = "423"
+	const participantsJSON = `[{"name":"Lisa Marino","number":"+15551234567","id":"434"},{"name":"Me","number":"+15550001111","is_me":true,"id":"433"}]`
+
+	mkMsgWithReactions := func(msgID string, tsMS int64, isMe, isOld bool, reactions []*gmproto.ReactionEntry) *libgm.WrappedMessage {
+		return &libgm.WrappedMessage{
+			IsOld: isOld,
+			Message: &gmproto.Message{
+				MessageID:      msgID,
+				ConversationID: convID,
+				Timestamp:      tsMS * 1000,
+				SenderParticipant: &gmproto.Participant{
+					IsMe:     isMe,
+					FullName: "Sender",
+					ID:       &gmproto.SmallInfo{Number: "+15551234567"},
+				},
+				MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_OUTGOING_COMPLETE},
+				MessageInfo: []*gmproto.MessageInfo{{
+					Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "photo"}},
+				}},
+				Reactions: reactions,
+			},
+		}
+	}
+	mkReaction := func(emoji string, actorIDs ...string) *gmproto.ReactionEntry {
+		return &gmproto.ReactionEntry{
+			ParticipantIDs: actorIDs,
+			Data:           &gmproto.ReactionData{Unicode: emoji},
+		}
+	}
+	mkConv := func(tsMS int64, unread bool) *gmproto.Conversation {
+		return &gmproto.Conversation{
+			ConversationID:       convID,
+			Name:                 "Lisa Marino",
+			LastMessageTimestamp: tsMS * 1000,
+			Unread:               unread,
+			Participants: []*gmproto.Participant{
+				{FullName: "Lisa Marino", ID: &gmproto.SmallInfo{Number: "+15551234567", ParticipantID: "434"}},
+				{FullName: "Me", IsMe: true, ID: &gmproto.SmallInfo{Number: "+15550001111", ParticipantID: "433"}},
+			},
+		}
+	}
+	newSeededHandler := func(t *testing.T) (*db.Store, *EventHandler, *int) {
+		t.Helper()
+		store, err := db.New(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           "Lisa Marino",
+			Participants:   participantsJSON,
+			LastMessageTS:  1000,
+			UnreadCount:    0,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertMessage(&db.Message{
+			MessageID:      "18921",
+			ConversationID: convID,
+			Body:           "see you at 5",
+			IsFromMe:       true,
+			TimestampMS:    1000,
+			Status:         "OUTGOING_COMPLETE",
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		convChanges := 0
+		return store, &EventHandler{
+			Store:                 store,
+			Logger:                zerolog.Nop(),
+			OnConversationsChange: func() { convChanges++ },
+		}, &convChanges
+	}
+
+	t.Run("live RCS non-self reaction marks unread, survives trailing snapshot, and clears on phone read or MarkConversationReadUpTo", func(t *testing.T) {
+		store, h, convChanges := newSeededHandler(t)
+
+		// Live reaction on outgoing message 18921 (ts=1000).
+		h.Handle(mkMsgWithReactions("18921", 1000, true, false, []*gmproto.ReactionEntry{mkReaction("❤️", "434")}))
+		convo, _ := store.GetConversation(convID)
+		if convo.UnreadCount != 1 {
+			t.Fatalf("after RCS reaction: UnreadCount=%d, want 1", convo.UnreadCount)
+		}
+		if *convChanges != 1 {
+			t.Fatalf("OnConversationsChange=%d, want 1", *convChanges)
+		}
+
+		// Pre-reaction stale snapshot (ts=1000, Unread=false) must not clobber unread or consume the trailing guard.
+		h.Handle(mkConv(1000, false))
+		convo, _ = store.GetConversation(convID)
+		if convo.UnreadCount != 1 {
+			t.Fatalf("after pre-reaction snapshot: UnreadCount=%d, want 1", convo.UnreadCount)
+		}
+
+		// Trailing snapshot at the reaction's timestamp (ts=2000, Unread=false) must not clobber unread.
+		h.Handle(mkConv(2000, false))
+		convo, _ = store.GetConversation(convID)
+		if convo.UnreadCount != 1 || convo.LastMessageTS != 2000 {
+			t.Fatalf("after trailing reaction snapshot: UnreadCount=%d LastMessageTS=%d, want 1/2000", convo.UnreadCount, convo.LastMessageTS)
+		}
+
+		// Viewing the reacted message (upToMS=1000 < last_message_ts=2000) clears unread_count=0.
+		if err := store.MarkConversationReadUpTo(convID, 1000); err != nil {
+			t.Fatal(err)
+		}
+		convo, _ = store.GetConversation(convID)
+		if convo.UnreadCount != 0 {
+			t.Fatalf("after MarkConversationReadUpTo(1000): UnreadCount=%d, want 0", convo.UnreadCount)
+		}
+
+		// Changing emoji from ❤️ to 😂 marks unread again; later phone-read snapshot after Unread=true clears it.
+		h.Handle(mkMsgWithReactions("18921", 1000, true, false, []*gmproto.ReactionEntry{mkReaction("😂", "434")}))
+		convo, _ = store.GetConversation(convID)
+		if convo.UnreadCount != 1 {
+			t.Fatalf("after emoji change: UnreadCount=%d, want 1", convo.UnreadCount)
+		}
+		h.Handle(mkConv(3000, true))
+		h.Handle(mkConv(3000, false))
+		convo, _ = store.GetConversation(convID)
+		if convo.UnreadCount != 0 {
+			t.Fatalf("after phone-read snapshot: UnreadCount=%d, want 0", convo.UnreadCount)
+		}
+	})
+
+	t.Run("trailing Unread=false snapshot protects first echo then later phone-read snapshot clears", func(t *testing.T) {
+		store, h, _ := newSeededHandler(t)
+		h.Handle(mkMsgWithReactions("18921", 1000, true, false, []*gmproto.ReactionEntry{mkReaction("❤️", "434")}))
+		h.Handle(mkConv(2000, false))
+		if convo, _ := store.GetConversation(convID); convo.UnreadCount != 1 {
+			t.Fatalf("after first trailing snapshot: UnreadCount=%d, want 1", convo.UnreadCount)
+		}
+		// Second Unread=false snapshot after reaction timestamp clears unread (phone cleared unread after reaction).
+		h.Handle(mkConv(2000, false))
+		if convo, _ := store.GetConversation(convID); convo.UnreadCount != 0 {
+			t.Fatalf("after subsequent phone-read snapshot: UnreadCount=%d, want 0", convo.UnreadCount)
+		}
+	})
+
+	t.Run("RCS reaction on already-unread conversation updates reaction_unread_ts when snapshot arrives so MarkConversationReadUpTo clears", func(t *testing.T) {
+		store, h, _ := newSeededHandler(t)
+		// Seed conversation as already unread (e.g., from an earlier unread message at ts=1000).
+		if err := store.UpsertConversation(&db.Conversation{
+			ConversationID: convID,
+			Name:           "Lisa Marino",
+			Participants:   participantsJSON,
+			LastMessageTS:  1000,
+			UnreadCount:    1,
+			SourcePlatform: "sms",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Live RCS reaction arrives on 18921 (ts=1000) while UnreadCount is already 1,
+		// followed by Conversation snapshot at ts=3000 with Unread=true.
+		h.Handle(mkMsgWithReactions("18921", 1000, true, false, []*gmproto.ReactionEntry{mkReaction("❤️", "434")}))
+		h.Handle(mkConv(3000, true))
+		if err := store.MarkConversationReadUpTo(convID, 1000); err != nil {
+			t.Fatal(err)
+		}
+		if convo, _ := store.GetConversation(convID); convo.UnreadCount != 0 {
+			t.Fatalf("after MarkConversationReadUpTo(1000) with prior unread: UnreadCount=%d, want 0", convo.UnreadCount)
+		}
+	})
+
+	t.Run("self reaction, duplicate replay, and IsOld backfill do not mark unread", func(t *testing.T) {
+		store, h, _ := newSeededHandler(t)
+
+		// Self reaction ("433" has is_me=true).
+		h.Handle(mkMsgWithReactions("18921", 1000, true, false, []*gmproto.ReactionEntry{mkReaction("👍", "433")}))
+		if convo, _ := store.GetConversation(convID); convo.UnreadCount != 0 {
+			t.Fatalf("after self reaction: UnreadCount=%d, want 0", convo.UnreadCount)
+		}
+
+		// Old/backfill reaction (IsOld=true).
+		h.Handle(mkMsgWithReactions("18921", 1000, true, true, []*gmproto.ReactionEntry{mkReaction("👍", "433"), mkReaction("❤️", "434")}))
+		if convo, _ := store.GetConversation(convID); convo.UnreadCount != 0 {
+			t.Fatalf("after IsOld reaction: UnreadCount=%d, want 0", convo.UnreadCount)
+		}
+
+		// Live duplicate replay of already-stored reaction (no new reaction).
+		h.Handle(mkMsgWithReactions("18921", 1000, true, false, []*gmproto.ReactionEntry{mkReaction("👍", "433"), mkReaction("❤️", "434")}))
+		if convo, _ := store.GetConversation(convID); convo.UnreadCount != 0 {
+			t.Fatalf("after duplicate reaction replay: UnreadCount=%d, want 0", convo.UnreadCount)
+		}
+	})
+
+	t.Run("live non-self tapback marks unread and clears on MarkConversationReadUpTo; self, removal, old, and duplicate tapbacks stay read", func(t *testing.T) {
+		store, h, _ := newSeededHandler(t)
+		mkTapback := func(msgID, body string, tsMS int64, isMe, isOld bool) *libgm.WrappedMessage {
+			return &libgm.WrappedMessage{
+				IsOld: isOld,
+				Message: &gmproto.Message{
+					MessageID:      msgID,
+					ConversationID: convID,
+					Timestamp:      tsMS * 1000,
+					SenderParticipant: &gmproto.Participant{
+						IsMe:     isMe,
+						FullName: "Sender",
+						ID:       &gmproto.SmallInfo{Number: "+15551234567"},
+					},
+					MessageStatus: &gmproto.MessageStatus{Status: gmproto.MessageStatusType_INCOMING_COMPLETE},
+					MessageInfo: []*gmproto.MessageInfo{{
+						Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: body}},
+					}},
+				},
+			}
+		}
+
+		// Live non-self tapback marks unread=1 and survives trailing Unread=false snapshot at 6000.
+		h.Handle(mkTapback("tap-1", `Loved "see you at 5"`, 6000, false, false))
+		convo, _ := store.GetConversation(convID)
+		if convo.UnreadCount != 1 || convo.LastMessageTS != 6000 {
+			t.Fatalf("after live tapback: UnreadCount=%d LastMessageTS=%d, want 1/6000", convo.UnreadCount, convo.LastMessageTS)
+		}
+		h.Handle(mkConv(6000, false))
+		if convo, _ = store.GetConversation(convID); convo.UnreadCount != 1 {
+			t.Fatalf("after trailing tapback snapshot: UnreadCount=%d, want 1", convo.UnreadCount)
+		}
+		if err := store.MarkConversationReadUpTo(convID, 1000); err != nil {
+			t.Fatal(err)
+		}
+		if convo, _ = store.GetConversation(convID); convo.UnreadCount != 0 {
+			t.Fatalf("after MarkConversationReadUpTo(1000) for tapback: UnreadCount=%d, want 0", convo.UnreadCount)
+		}
+
+		// Duplicate tapback replay does not re-mark unread.
+		h.Handle(mkTapback("tap-dup", `Loved "see you at 5"`, 6100, false, false))
+		// Tapback removal does not mark unread.
+		h.Handle(mkTapback("tap-rem", `Removed a heart from "see you at 5"`, 6200, false, false))
+		// Self tapback does not mark unread.
+		h.Handle(mkTapback("tap-self", `Liked "see you at 5"`, 6300, true, false))
+		// Old tapback (IsOld=true) does not mark unread.
+		h.Handle(mkTapback("tap-old", `Emphasized "see you at 5"`, 6400, false, true))
+
+		if convo, _ = store.GetConversation(convID); convo.UnreadCount != 0 {
+			t.Fatalf("after non-unread tapbacks: UnreadCount=%d, want 0", convo.UnreadCount)
 		}
 	})
 }

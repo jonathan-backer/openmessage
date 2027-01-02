@@ -400,16 +400,38 @@ func (s *Store) DeleteConversation(id string) error {
 }
 
 func (s *Store) MarkConversationRead(id string) error {
-	_, err := s.db.Exec(`UPDATE conversations SET unread_count = 0 WHERE conversation_id = ?`, id)
+	_, err := s.db.Exec(`
+		UPDATE conversations
+		SET unread_count = 0,
+		    reaction_unread_pending = 0,
+		    reaction_unread_ts = 0,
+		    reaction_target_ts = 0
+		WHERE conversation_id = ?
+	`, id)
+	return err
+}
+
+// IncrementConversationUnread atomically increments unread_count by 1 for a
+// conversation (ensuring at least 1).
+func (s *Store) IncrementConversationUnread(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE conversations SET unread_count = MAX(unread_count, 0) + 1 WHERE conversation_id = ?`, id)
 	return err
 }
 
 // MarkConversationReadUpTo clears unread_count when no non-tombstone incoming
 // message in the conversation is newer than upToMS (and for Google chats, when
-// last_message_ts is not ahead of every stored message).
+// last_message_ts is not ahead of every stored message or is explained by a
+// reaction whose target message has been seen).
 func (s *Store) MarkConversationReadUpTo(id string, upToMS int64) error {
 	_, err := s.db.Exec(`
-		UPDATE conversations SET unread_count = 0
+		UPDATE conversations
+		SET unread_count = 0,
+		    reaction_unread_pending = 0,
+		    reaction_unread_ts = 0,
+		    reaction_target_ts = 0
 		WHERE conversation_id = ?
 		  AND NOT EXISTS (
 		    SELECT 1 FROM messages
@@ -422,13 +444,18 @@ func (s *Store) MarkConversationReadUpTo(id string, upToMS int64) error {
 		  AND (
 		    source_platform <> 'sms'
 		    OR last_message_ts <= ?
+		    OR (
+		      reaction_unread_ts > 0
+		      AND last_message_ts <= reaction_unread_ts
+		      AND ? >= reaction_target_ts
+		    )
 		    OR EXISTS (
 		      SELECT 1 FROM messages
 		      WHERE messages.conversation_id = conversations.conversation_id
 		        AND timestamp_ms >= conversations.last_message_ts
 		    )
 		  )
-	`, id, upToMS, upToMS)
+	`, id, upToMS, upToMS, upToMS)
 	return err
 }
 
@@ -766,17 +793,77 @@ func (s *Store) ApplyConversationSnapshot(c *Conversation) error {
 	if err != nil {
 		return err
 	}
+	var nextPending int
+	var nextReactionTS, nextTargetTS int64
+	updateReactionMeta := false
 	if existing != nil {
+		var reactionPending int
+		var reactionUnreadTS, reactionTargetTS int64
+		if rerr := tx.QueryRow(`
+			SELECT reaction_unread_pending, reaction_unread_ts, reaction_target_ts
+			FROM conversations
+			WHERE conversation_id = ?
+		`, snap.ConversationID).Scan(&reactionPending, &reactionUnreadTS, &reactionTargetTS); rerr != nil {
+			return rerr
+		}
+		nextPending = reactionPending
+		nextReactionTS = reactionUnreadTS
+		nextTargetTS = reactionTargetTS
+		updateReactionMeta = true
+
 		snapshotTS := snap.LastMessageTS
 		if snapshotTS < existing.LastMessageTS {
 			snap.LastMessageTS = existing.LastMessageTS
 		}
-		if snap.UnreadCount > 0 && existing.UnreadCount == 0 && snapshotTS <= existing.LastMessageTS {
-			snap.UnreadCount = 0
+		if snap.UnreadCount > 0 {
+			if existing.UnreadCount == 0 && snapshotTS <= existing.LastMessageTS {
+				snap.UnreadCount = 0
+			} else {
+				if existing.UnreadCount > snap.UnreadCount {
+					snap.UnreadCount = existing.UnreadCount
+				}
+				nextPending = 0
+				if reactionPending > 0 {
+					if snap.LastMessageTS > nextReactionTS {
+						nextReactionTS = snap.LastMessageTS
+					}
+				}
+			}
+		} else if existing.UnreadCount > 0 {
+			if snapshotTS < existing.LastMessageTS {
+				snap.UnreadCount = existing.UnreadCount
+			} else if reactionPending == 1 {
+				snap.UnreadCount = existing.UnreadCount
+				if snap.LastMessageTS > nextReactionTS {
+					nextReactionTS = snap.LastMessageTS
+				}
+				if snapshotTS > existing.LastMessageTS || existing.LastMessageTS > reactionTargetTS {
+					nextPending = 0
+				}
+			} else {
+				nextPending = 0
+				nextReactionTS = 0
+				nextTargetTS = 0
+			}
+		} else {
+			nextPending = 0
+			nextReactionTS = 0
+			nextTargetTS = 0
 		}
 	}
 	if err := upsertConversationTx(tx, &snap); err != nil {
 		return err
+	}
+	if updateReactionMeta {
+		if _, err := tx.Exec(`
+			UPDATE conversations
+			SET reaction_unread_pending = ?,
+			    reaction_unread_ts = ?,
+			    reaction_target_ts = ?
+			WHERE conversation_id = ?
+		`, nextPending, nextReactionTS, nextTargetTS, snap.ConversationID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
